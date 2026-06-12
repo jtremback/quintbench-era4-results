@@ -14,6 +14,7 @@
 
 import contextlib
 import logging
+import threading
 import time
 
 from mobly import asserts
@@ -27,6 +28,8 @@ from mobly import signals
 # record for `expects` module to use as well as providing a way to get the
 # globally recorded errors.
 DEFAULT_TEST_RESULT_RECORD = records.TestResultRecord('mobly', 'global')
+
+_thread_local = threading.local()
 
 
 class _ExpectErrorRecorder:
@@ -70,6 +73,26 @@ class _ExpectErrorRecorder:
     """
     self._count += 1
     self._record.add_error('expect@%s+%s' % (time.time(), self._count), error)
+
+
+class _ThreadLocalRecorderProxy:
+  """Thread-local proxy for _ExpectErrorRecorder.
+
+  Ensures expects.recorder is thread-safe when multiple tests run
+  concurrently (e.g. in grouped execution with explicit mode).
+  Each thread gets its own _ExpectErrorRecorder instance.
+  """
+
+  def _get(self):
+    if not hasattr(_thread_local, '_recorder'):
+      _thread_local._recorder = _ExpectErrorRecorder(DEFAULT_TEST_RESULT_RECORD)
+    return _thread_local._recorder
+
+  def reset_internal_states(self, record=None):
+    self._get().reset_internal_states(record)
+
+  def __getattr__(self, name):
+    return getattr(self._get(), name)
 
 
 def expect_true(condition, msg, extras=None):
@@ -162,4 +185,4 @@ def expect_no_raises(message=None, extras=None):
     recorder.add_error(e_record)
 
 
-recorder = _ExpectErrorRecorder(DEFAULT_TEST_RESULT_RECORD)
+recorder = _ThreadLocalRecorderProxy()
