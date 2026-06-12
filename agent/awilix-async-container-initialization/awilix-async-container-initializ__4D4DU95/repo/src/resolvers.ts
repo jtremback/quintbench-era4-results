@@ -15,6 +15,20 @@ import { isFunction, uniq } from './utils'
 export const RESOLVER = Symbol('Awilix Resolver Config')
 
 /**
+ * Symbol used to store the initializer function on a resolver.
+ * @internal
+ */
+export const INITIALIZER = Symbol('Awilix Initializer')
+
+/**
+ * Function type for async/sync service initializers.
+ * Receives the resolved instance and may return a replacement instance.
+ */
+export type InitializerFunction<T> = (
+  instance: T,
+) => T | void | Promise<T | void>
+
+/**
  * Gets passed the container and is expected to return an object
  * whose properties are accessible at construction time for the
  * configured resolver.
@@ -46,6 +60,7 @@ export interface BuildResolver<T> extends Resolver<T>, BuildResolverOptions<T> {
   proxy(): this
   classic(): this
   inject(injector: InjectorFunction): this
+  initializer(fn: InitializerFunction<T>): this
 }
 
 /**
@@ -167,9 +182,11 @@ export function asFunction<T>(
 
   opts = makeOptions(defaults, opts, (fn as any)[RESOLVER])
 
+  const __deps = parseDependencies(fn).map((p) => p.name)
   const resolve = generateResolve(fn)
   const result = {
     resolve,
+    __deps,
     ...opts,
   }
 
@@ -205,6 +222,7 @@ export function asClass<T = object>(
 
   opts = makeOptions(defaults, opts, (Type as any)[RESOLVER])
 
+  const __deps = parseDependencies(Type).map((p) => p.name)
   // A function to handle object construction for us, as to make the generateResolve more reusable
   const newClass = function newClass(...args: unknown[]) {
     return Reflect.construct(Type, args)
@@ -215,6 +233,7 @@ export function asClass<T = object>(
     createBuildResolver({
       ...opts,
       resolve,
+      __deps,
     }),
   )
 }
@@ -268,6 +287,13 @@ export function createBuildResolver<T, B extends Resolver<T>>(
     })
   }
 
+  function setInitializer(this: any, fn: InitializerFunction<any>) {
+    return createBuildResolver({
+      ...this,
+      [INITIALIZER]: fn,
+    } as any)
+  }
+
   return updateResolver(obj, {
     setLifetime,
     inject,
@@ -277,6 +303,7 @@ export function createBuildResolver<T, B extends Resolver<T>>(
     setInjectionMode,
     proxy: partial(setInjectionMode, InjectionMode.PROXY),
     classic: partial(setInjectionMode, InjectionMode.CLASSIC),
+    initializer: setInitializer,
   })
 }
 

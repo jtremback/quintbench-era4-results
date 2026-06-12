@@ -172,3 +172,29 @@ export class AwilixRegistrationError extends AwilixError {
     super(msg)
   }
 }
+
+/**
+ * Error thrown when attempting to resolve a service that has not been initialized yet.
+ */
+export class AwilixNotInitializedError extends AwilixError {
+  constructor(name: string) {
+    super(
+      `Registration '${name}' has an initializer and has not been initialized yet. ` +
+        `Call container.initialize() before resolving this service. (not initialized)`,
+    )
+  }
+}
+
+/**
+ * Error thrown when an initializer function throws during container.initialize().
+ * The original error is available via the `cause` property.
+ */
+export class AwilixInitializationError extends AwilixError {
+  cause: Error
+  constructor(name: string, originalError: Error) {
+    super(
+      `Failed to initialize '${name}': ${originalError.message}`,
+    )
+    this.cause = originalError
+  }
+}
