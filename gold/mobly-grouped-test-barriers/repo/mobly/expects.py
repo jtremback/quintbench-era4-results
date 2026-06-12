@@ -14,6 +14,7 @@
 
 import contextlib
 import logging
+import threading
 import time
 
 from mobly import asserts
@@ -32,32 +33,55 @@ DEFAULT_TEST_RESULT_RECORD = records.TestResultRecord('mobly', 'global')
 class _ExpectErrorRecorder:
   """Singleton used to store errors caught via `expect_*` functions in test.
 
-  This class is only instantiated once as a singleton. It holds a reference
-  to the record object for the test currently executing.
+  This class is thread-safe and uses thread-local storage to maintain separate
+  state for concurrent test execution. It holds a reference to the record object
+  for the test currently executing in each thread.
   """
 
   def __init__(self, record=None):
-    self.reset_internal_states(record=record)
+    self._thread_local = threading.local()
+    self._record = None
+    self._count = 0
+    if record:
+      self.reset_internal_states(record=record)
 
   def reset_internal_states(self, record=None):
     """Resets the internal state of the recorder.
 
+    Uses thread-local storage if called from a non-main thread, otherwise
+    uses instance variables for backward compatibility.
+
     Args:
       record: records.TestResultRecord, the test record for a test.
     """
-    self._record = None
-    self._count = 0
-    self._record = record
+    if threading.current_thread() != threading.main_thread():
+      self._thread_local.record = record
+      self._thread_local.count = 0
+    else:
+      self._record = record
+      self._count = 0
 
   @property
   def has_error(self):
     """If any error has been recorded since the last reset."""
+    if hasattr(self._thread_local, 'count'):
+      return self._thread_local.count > 0
     return self._count > 0
 
   @property
   def error_count(self):
     """The number of errors that have been recorded since last reset."""
+    if hasattr(self._thread_local, 'count'):
+      return self._thread_local.count
     return self._count
+
+  @property
+  def error_extras(self):
+    """Gets error extras from the current record."""
+    record = getattr(self._thread_local, 'record', None) or self._record
+    if record and hasattr(record, 'extra_errors'):
+      return record.extra_errors
+    return None
 
   def add_error(self, error):
     """Record an error from expect APIs.
@@ -68,8 +92,14 @@ class _ExpectErrorRecorder:
     Args:
       error: Exception or signals.ExceptionRecord, the error to add.
     """
-    self._count += 1
-    self._record.add_error('expect@%s+%s' % (time.time(), self._count), error)
+    if hasattr(self._thread_local, 'record'):
+      self._thread_local.count += 1
+      self._thread_local.record.add_error(
+          'expect@%s+%s' % (time.time(), self._thread_local.count), error
+      )
+    else:
+      self._count += 1
+      self._record.add_error('expect@%s+%s' % (time.time(), self._count), error)
 
 
 def expect_true(condition, msg, extras=None):

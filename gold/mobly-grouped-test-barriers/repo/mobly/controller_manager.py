@@ -206,6 +206,28 @@ class ControllerManager:
         self._class_name, module.MOBLY_CONTROLLER_CONFIG_NAME, controller_info
     )
 
+  def has_registered_controllers(self):
+    """Checks if any controllers are currently registered.
+
+    Returns:
+      bool: True if at least one controller is registered, False otherwise.
+    """
+    return bool(self._controller_objects)
+
+  def get_registered_controller_objects_with_metadata(self):
+    result = {}
+    for module_ref_name, objects in self._controller_objects.items():
+      module = self._controller_modules[module_ref_name]
+      config_name = module.MOBLY_CONTROLLER_CONFIG_NAME
+      original_configs = self.controller_configs.get(config_name, [])
+      paired = []
+      for i, obj in enumerate(objects):
+        config = original_configs[i] if i < len(original_configs) else {}
+        paired.append((obj, config))
+
+      result[config_name] = paired
+    return result
+
   def get_controller_info_records(self):
     """Get the info records for all the controller objects in the manager.
 
