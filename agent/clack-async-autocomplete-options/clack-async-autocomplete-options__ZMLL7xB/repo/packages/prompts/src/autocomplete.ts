@@ -41,15 +41,27 @@ function getSelectedOptions<T>(values: T[], options: Option<T>[]): Option<T>[] {
 	return results;
 }
 
+/** Async resolver type: receives search string and options (including AbortSignal). */
+type AsyncOptionsResolver<Value> = (
+	search: string,
+	opts: { signal: AbortSignal }
+) => Option<Value>[] | Promise<Option<Value>[]>;
+
 interface AutocompleteSharedOptions<Value> extends CommonOptions {
 	/**
 	 * The message to display to the user.
 	 */
 	message: string;
 	/**
-	 * Available options for the autocomplete prompt.
+	 * Available options: static array, synchronous function, or async function.
+	 * Async functions receive (search, { signal }) and return a Promise<Option[]>.
+	 * Async detection works regardless of parameter count — the first invocation
+	 * checks whether the return value is thenable.
 	 */
-	options: Option<Value>[] | ((this: AutocompletePrompt<Option<Value>>) => Option<Value>[]);
+	options:
+		| Option<Value>[]
+		| ((this: AutocompletePrompt<Option<Value>>) => Option<Value>[])
+		| AsyncOptionsResolver<Value>;
 	/**
 	 * Maximum number of items to display at once.
 	 */
@@ -65,8 +77,35 @@ interface AutocompleteSharedOptions<Value> extends CommonOptions {
 	/**
 	 * Custom filter function to match options against search input.
 	 * If not provided, a default filter that matches label, hint, and value is used.
+	 * Note: not applied to async results (async functions return pre-filtered results).
 	 */
 	filter?: (search: string, option: Option<Value>) => boolean;
+
+	// ── Async options ─────────────────────────────────────────────────────────
+	/** Debounce delay (ms) for async fetches. Default: 150. */
+	debounceMs?: number;
+	/** Cache fetched results by search key. */
+	cacheResults?: boolean;
+	/** Maximum cache entries (LRU eviction). Default: 100. */
+	maxCacheSize?: number;
+	/** Minimum input length before fetching. Empty string always fetches. Default: 0. */
+	minSearchLength?: number;
+	/** Maximum retry attempts on non-abort failure. Default: 0. */
+	maxRetries?: number;
+	/** Base delay between retries (ms). Default: 1000. */
+	retryDelay?: number;
+	/** Backoff strategy for retries. Default: 'linear'. */
+	retryBackoff?: 'linear' | 'exponential';
+	/** (Requires cacheResults) Serve cached results immediately while refetching in background. */
+	staleWhileRevalidate?: boolean;
+	/** Fallback options shown when all retries are exhausted and loadError is set. */
+	fallbackOptions?: Option<Value>[];
+	/** Minimum time (ms) loading stays true. Default: 0. */
+	loadingMinDuration?: number;
+	/** Message to show while fetching async results. Default: 'Loading…'. */
+	loadingMessage?: string;
+	/** Message to show when no results match. Default: 'No matches found'. */
+	noResultsMessage?: string;
 }
 
 export interface AutocompleteOptions<Value> extends AutocompleteSharedOptions<Value> {
@@ -95,6 +134,17 @@ export const autocomplete = <Value>(opts: AutocompleteOptions<Value>) => {
 		input: opts.input,
 		output: opts.output,
 		validate: opts.validate,
+		// async options
+		debounceMs: opts.debounceMs,
+		cacheResults: opts.cacheResults,
+		maxCacheSize: opts.maxCacheSize,
+		minSearchLength: opts.minSearchLength,
+		maxRetries: opts.maxRetries,
+		retryDelay: opts.retryDelay,
+		retryBackoff: opts.retryBackoff,
+		staleWhileRevalidate: opts.staleWhileRevalidate,
+		fallbackOptions: opts.fallbackOptions,
+		loadingMinDuration: opts.loadingMinDuration,
 		render() {
 			const hasGuide = opts.withGuide ?? settings.withGuide;
 			// Title and message display
@@ -144,6 +194,7 @@ export const autocomplete = <Value>(opts: AutocompleteOptions<Value>) => {
 					const barStyle = this.state === 'error' ? 'yellow' : 'cyan';
 					const guidePrefix = hasGuide ? `${styleText(barStyle, S_BAR)}  ` : '';
 					const guidePrefixEnd = hasGuide ? styleText(barStyle, S_BAR_END) : '';
+
 					// Display cursor position - show plain text in navigation mode
 					let searchText = '';
 					if (this.isNavigating || showPlaceholder) {
@@ -153,7 +204,7 @@ export const autocomplete = <Value>(opts: AutocompleteOptions<Value>) => {
 						searchText = ` ${this.userInputWithCursor}`;
 					}
 
-					// Show match count if filtered
+					// Show match count if filtered (only for sync options)
 					const matches =
 						this.filteredOptions.length !== options.length
 							? styleText(
@@ -162,12 +213,41 @@ export const autocomplete = <Value>(opts: AutocompleteOptions<Value>) => {
 								)
 							: '';
 
-					// No matches message
-					const noResults =
-						this.filteredOptions.length === 0 && userInput
-							? [`${guidePrefix}${styleText('yellow', 'No matches found')}`]
+					// Async state indicators
+					const loadingMsg = opts.loadingMessage ?? 'Loading…';
+					const noResultsMsg = opts.noResultsMessage ?? 'No matches found';
+					const minLen = opts.minSearchLength;
+
+					// Search-too-short hint
+					const searchTooShortLines =
+						this.searchTooShort && minLen !== undefined && minLen > 0
+							? [
+									`${guidePrefix}${styleText('dim', `Type at least ${minLen} character${minLen === 1 ? '' : 's'}…`)}`,
+								]
 							: [];
 
+					// Loading line
+					const loadingLines = this.loading
+						? [`${guidePrefix}${styleText('dim', loadingMsg)}`]
+						: [];
+
+					// Error line (load error, not validation error)
+					const loadErrorLines =
+						this.loadError && !this.loading
+							? [`${guidePrefix}${styleText('yellow', this.loadError)}`]
+							: [];
+
+					// No-matches message
+					const noResults =
+						!this.loading &&
+						!this.searchTooShort &&
+						!this.loadError &&
+						this.filteredOptions.length === 0 &&
+						userInput
+							? [`${guidePrefix}${styleText('yellow', noResultsMsg)}`]
+							: [];
+
+					// Validation error line
 					const validationError =
 						this.state === 'error' ? [`${guidePrefix}${styleText('yellow', this.error)}`] : [];
 
@@ -176,6 +256,9 @@ export const autocomplete = <Value>(opts: AutocompleteOptions<Value>) => {
 					}
 					headings.push(
 						`${guidePrefix}${styleText('dim', 'Search:')}${searchText}${matches}`,
+						...searchTooShortLines,
+						...loadingLines,
+						...loadErrorLines,
 						...noResults,
 						...validationError
 					);
@@ -189,14 +272,14 @@ export const autocomplete = <Value>(opts: AutocompleteOptions<Value>) => {
 
 					const footers = [`${guidePrefix}${instructions.join(' • ')}`, guidePrefixEnd];
 
-					// Render options with selection
+					// Render options with selection (hide when searchTooShort)
 					const displayOptions =
-						this.filteredOptions.length === 0
+						this.searchTooShort || this.filteredOptions.length === 0
 							? []
 							: limitOptions({
 									cursor: this.cursor,
 									options: this.filteredOptions,
-									columnPadding: hasGuide ? 3 : 0, // for `|  ` when guide is shown
+									columnPadding: hasGuide ? 3 : 0,
 									rowPadding: headings.length + footers.length,
 									style: (option, active) => {
 										return opt(
@@ -209,11 +292,7 @@ export const autocomplete = <Value>(opts: AutocompleteOptions<Value>) => {
 								});
 
 					// Return the formatted prompt
-					return [
-						...headings,
-						...displayOptions.map((option) => `${guidePrefix}${option}`),
-						...footers,
-					].join('\n');
+					return [...headings, ...displayOptions.map((option) => `${guidePrefix}${option}`), ...footers].join('\n');
 				}
 			}
 		},
@@ -284,6 +363,17 @@ export const autocompleteMultiselect = <Value>(opts: AutocompleteMultiSelectOpti
 		signal: opts.signal,
 		input: opts.input,
 		output: opts.output,
+		// async options
+		debounceMs: opts.debounceMs,
+		cacheResults: opts.cacheResults,
+		maxCacheSize: opts.maxCacheSize,
+		minSearchLength: opts.minSearchLength,
+		maxRetries: opts.maxRetries,
+		retryDelay: opts.retryDelay,
+		retryBackoff: opts.retryBackoff,
+		staleWhileRevalidate: opts.staleWhileRevalidate,
+		fallbackOptions: opts.fallbackOptions,
+		loadingMinDuration: opts.loadingMinDuration,
 		render() {
 			// Title and symbol
 			const title = `${styleText('gray', S_BAR)}\n${symbol(this.state)}  ${opts.message}\n`;
@@ -309,6 +399,11 @@ export const autocompleteMultiselect = <Value>(opts: AutocompleteMultiSelectOpti
 						)
 					: '';
 
+			// Async state indicators
+			const loadingMsg = opts.loadingMessage ?? 'Loading…';
+			const noResultsMsg = opts.noResultsMessage ?? 'No matches found';
+			const minLen = opts.minSearchLength;
+
 			// Render prompt state
 			switch (this.state) {
 				case 'submit': {
@@ -327,10 +422,33 @@ export const autocompleteMultiselect = <Value>(opts: AutocompleteMultiSelectOpti
 						`${styleText('dim', 'Type:')} to search`,
 					];
 
+					// Search-too-short hint
+					const searchTooShortLine =
+						this.searchTooShort && minLen !== undefined && minLen > 0
+							? [
+									`${styleText(barStyle, S_BAR)}  ${styleText('dim', `Type at least ${minLen} character${minLen === 1 ? '' : 's'}…`)}`,
+								]
+							: [];
+
+					// Loading line
+					const loadingLine = this.loading
+						? [`${styleText(barStyle, S_BAR)}  ${styleText('dim', loadingMsg)}`]
+						: [];
+
+					// Error line (load error)
+					const loadErrorLine =
+						this.loadError && !this.loading
+							? [`${styleText(barStyle, S_BAR)}  ${styleText('yellow', this.loadError)}`]
+							: [];
+
 					// No results message
 					const noResults =
-						this.filteredOptions.length === 0 && userInput
-							? [`${styleText(barStyle, S_BAR)}  ${styleText('yellow', 'No matches found')}`]
+						!this.loading &&
+						!this.searchTooShort &&
+						!this.loadError &&
+						this.filteredOptions.length === 0 &&
+						userInput
+							? [`${styleText(barStyle, S_BAR)}  ${styleText('yellow', noResultsMsg)}`]
 							: [];
 
 					const errorMessage =
@@ -342,6 +460,9 @@ export const autocompleteMultiselect = <Value>(opts: AutocompleteMultiSelectOpti
 					const headerLines = [
 						...`${title}${styleText(barStyle, S_BAR)}`.split('\n'),
 						`${styleText(barStyle, S_BAR)}  ${styleText('dim', 'Search:')} ${searchText}${matches}`,
+						...searchTooShortLine,
+						...loadingLine,
+						...loadErrorLine,
 						...noResults,
 						...errorMessage,
 					];
@@ -350,16 +471,18 @@ export const autocompleteMultiselect = <Value>(opts: AutocompleteMultiSelectOpti
 						styleText(barStyle, S_BAR_END),
 					];
 
-					// Get limited options for display
-					const displayOptions = limitOptions({
-						cursor: this.cursor,
-						options: this.filteredOptions,
-						style: (option, active) =>
-							formatOption(option, active, this.selectedValues, this.focusedValue),
-						maxItems: opts.maxItems,
-						output: opts.output,
-						rowPadding: headerLines.length + footerLines.length,
-					});
+					// Get limited options for display (hide when searchTooShort)
+					const displayOptions = this.searchTooShort
+						? []
+						: limitOptions({
+								cursor: this.cursor,
+								options: this.filteredOptions,
+								style: (option, active) =>
+									formatOption(option, active, this.selectedValues, this.focusedValue),
+								maxItems: opts.maxItems,
+								output: opts.output,
+								rowPadding: headerLines.length + footerLines.length,
+							});
 
 					// Build the prompt display
 					return [

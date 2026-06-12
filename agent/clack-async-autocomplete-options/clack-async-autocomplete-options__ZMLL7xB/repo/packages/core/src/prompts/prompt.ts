@@ -263,6 +263,10 @@ export default class Prompt<TValue> {
 		this.unsubscribe();
 	}
 
+	protected _requestRender(): void {
+		(this as any).render();
+	}
+
 	private restoreCursor() {
 		const lines =
 			wrapAnsi(this._prevFrame, process.stdout.columns, { hard: true, trim: false }).split('\n')
