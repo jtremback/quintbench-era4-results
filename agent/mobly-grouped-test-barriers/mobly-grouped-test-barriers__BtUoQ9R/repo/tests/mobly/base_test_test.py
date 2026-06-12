@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import threading
 import functools
 import io
 import os
@@ -2826,3 +2827,501 @@ class BaseTestTest(unittest.TestCase):
 
 if __name__ == '__main__':
   unittest.main()
+
+
+class GroupedExecutionTest(unittest.TestCase):
+  """Tests for global_setup/global_teardown/group_setup/group_teardown hooks."""
+
+  def setUp(self):
+    self.tmp_dir = tempfile.mkdtemp()
+    self.mock_test_cls_configs = config_parser.TestRunConfig()
+    self.summary_file = os.path.join(self.tmp_dir, 'summary.yaml')
+    self.mock_test_cls_configs.summary_writer = records.TestSummaryWriter(
+        self.summary_file
+    )
+    self.mock_test_cls_configs.controller_configs = {}
+    self.mock_test_cls_configs.log_path = self.tmp_dir
+    self.mock_test_cls_configs.user_params = {}
+
+  def tearDown(self):
+    shutil.rmtree(self.tmp_dir)
+
+  def _make_config(self, controller_name='TestDevice', entries=None):
+    cfg = self.mock_test_cls_configs.copy()
+    if entries is not None:
+      cfg.controller_configs[controller_name] = entries
+    return cfg
+
+  # =========================================================================
+  # no_entries mode
+  # =========================================================================
+
+  def test_no_entries_global_setup_and_teardown_run(self):
+    """No entries: global_setup and global_teardown run; tests run once."""
+    call_log = []
+
+    class MyTest(base_test.BaseTestClass):
+
+      def global_setup(self):
+        call_log.append('global_setup')
+
+      def global_teardown(self):
+        call_log.append('global_teardown')
+
+      def test_foo(self):
+        call_log.append('test_foo')
+
+    bt = MyTest(self.mock_test_cls_configs)
+    bt.run(['test_foo'])
+    self.assertEqual(call_log, ['global_setup', 'test_foo', 'global_teardown'])
+    self.assertEqual(len(bt.results.passed), 1)
+    self.assertEqual(bt.results.passed[0].test_name, 'test_foo')
+
+  def test_no_entries_global_setup_failure_skips_tests(self):
+    """global_setup error: records under 'global_setup', no tests run,
+    global_teardown still runs."""
+    call_log = []
+
+    class MyTest(base_test.BaseTestClass):
+
+      def global_setup(self):
+        call_log.append('global_setup')
+        raise Exception('global_setup failed')
+
+      def global_teardown(self):
+        call_log.append('global_teardown')
+
+      def test_foo(self):
+        call_log.append('test_foo')
+
+    bt = MyTest(self.mock_test_cls_configs)
+    bt.run(['test_foo'])
+    self.assertIn('global_setup', call_log)
+    self.assertNotIn('test_foo', call_log)
+    self.assertIn('global_teardown', call_log)
+    error_names = [r.test_name for r in bt.results.error]
+    self.assertIn('global_setup', error_names)
+
+  def test_no_entries_setup_class_still_runs(self):
+    """No entries: existing setup_class/teardown_class still work."""
+    call_log = []
+
+    class MyTest(base_test.BaseTestClass):
+
+      def setup_class(self):
+        call_log.append('setup_class')
+
+      def teardown_class(self):
+        call_log.append('teardown_class')
+
+      def test_foo(self):
+        call_log.append('test_foo')
+
+    bt = MyTest(self.mock_test_cls_configs)
+    bt.run(['test_foo'])
+    self.assertEqual(
+        call_log, ['setup_class', 'test_foo', 'teardown_class']
+    )
+
+  def test_no_entries_current_device_raises(self):
+    """In no-entries mode, current_device in a test raises AttributeError."""
+
+    class MyTest(base_test.BaseTestClass):
+
+      def test_foo(self):
+        _ = self.current_device
+
+    bt = MyTest(self.mock_test_cls_configs)
+    bt.run(['test_foo'])
+    self.assertEqual(len(bt.results.error), 1)
+
+  # =========================================================================
+  # implicit mode
+  # =========================================================================
+
+  def test_implicit_mode_group_setup_and_teardown(self):
+    """Implicit: group_setup/teardown called once with all devices."""
+    cfg = self._make_config(entries=[{'id': 'dev1'}, {'id': 'dev2'}])
+    call_log = []
+    group_setup_devices = []
+
+    class MyTest(base_test.BaseTestClass):
+
+      def global_setup(self):
+        call_log.append('global_setup')
+
+      def group_setup(self, devices):
+        call_log.append('group_setup')
+        group_setup_devices.extend(devices)
+
+      def group_teardown(self, devices):
+        call_log.append('group_teardown')
+
+      def global_teardown(self):
+        call_log.append('global_teardown')
+
+      def test_foo(self):
+        call_log.append('test_foo')
+
+    bt = MyTest(cfg)
+    bt.run(['test_foo'])
+    self.assertEqual(call_log, [
+        'global_setup', 'group_setup', 'test_foo',
+        'group_teardown', 'global_teardown',
+    ])
+    self.assertEqual(len(group_setup_devices), 2)
+
+  def test_implicit_mode_group_setup_failure_skips_tests(self):
+    """Implicit: group_setup failure skips tests but group_teardown runs."""
+    cfg = self._make_config(entries=[{'id': 'dev1'}])
+    call_log = []
+
+    class MyTest(base_test.BaseTestClass):
+
+      def group_setup(self, devices):
+        call_log.append('group_setup')
+        raise Exception('group_setup failed')
+
+      def group_teardown(self, devices):
+        call_log.append('group_teardown')
+
+      def test_foo(self):
+        call_log.append('test_foo')
+
+    bt = MyTest(cfg)
+    bt.run(['test_foo'])
+    self.assertIn('group_setup', call_log)
+    self.assertNotIn('test_foo', call_log)
+    self.assertIn('group_teardown', call_log)
+
+  def test_implicit_mode_group_setup_returns_false(self):
+    """Implicit: group_setup returning False skips tests."""
+    cfg = self._make_config(entries=[{'id': 'dev1'}])
+    call_log = []
+
+    class MyTest(base_test.BaseTestClass):
+
+      def group_setup(self, devices):
+        call_log.append('group_setup')
+        return False
+
+      def group_teardown(self, devices):
+        call_log.append('group_teardown')
+
+      def test_foo(self):
+        call_log.append('test_foo')
+
+    bt = MyTest(cfg)
+    bt.run(['test_foo'])
+    self.assertIn('group_setup', call_log)
+    self.assertNotIn('test_foo', call_log)
+    self.assertIn('group_teardown', call_log)
+
+  def test_implicit_mode_current_device_is_first_device(self):
+    """Implicit: current_device_id in test method is first participant's."""
+    cfg = self._make_config(entries=[{'id': 'dev1'}, {'id': 'dev2'}])
+    captured = []
+
+    class MyTest(base_test.BaseTestClass):
+
+      def test_foo(self):
+        captured.append(self.current_device_id)
+
+    bt = MyTest(cfg)
+    bt.run(['test_foo'])
+    self.assertEqual(captured, ['dev1'])
+
+  def test_implicit_mode_test_runs_once(self):
+    """Implicit: each test runs exactly once regardless of participant count."""
+    cfg = self._make_config(entries=[{'id': 'a'}, {'id': 'b'}, {'id': 'c'}])
+    test_count = []
+
+    class MyTest(base_test.BaseTestClass):
+
+      def test_foo(self):
+        test_count.append(1)
+
+    bt = MyTest(cfg)
+    bt.run(['test_foo'])
+    self.assertEqual(sum(test_count), 1)
+
+  # =========================================================================
+  # explicit mode
+  # =========================================================================
+
+  def test_explicit_mode_tests_run_per_participant(self):
+    """Explicit: each test runs once per participant."""
+    cfg = self._make_config(entries=[
+        {'group': 'g1', 'id': 'p1'},
+        {'group': 'g1', 'id': 'p2'},
+    ])
+    test_participants = []
+    lock = threading.Lock()
+
+    class MyTest(base_test.BaseTestClass):
+
+      def test_foo(self):
+        with lock:
+          test_participants.append(self.current_device_id)
+
+    bt = MyTest(cfg)
+    bt.run(['test_foo'])
+    self.assertEqual(sorted(test_participants), ['p1', 'p2'])
+    self.assertEqual(
+        [r.test_name for r in bt.results.passed].count('test_foo'), 2
+    )
+
+  def test_explicit_mode_result_records_use_original_test_name(self):
+    """Explicit: result records use original test name, no '[id]' suffix."""
+    cfg = self._make_config(entries=[
+        {'group': 'g1', 'id': 'p1'},
+        {'group': 'g1', 'id': 'p2'},
+    ])
+
+    class MyTest(base_test.BaseTestClass):
+
+      def test_foo(self):
+        pass
+
+    bt = MyTest(cfg)
+    bt.run(['test_foo'])
+    for record in bt.results.passed:
+      self.assertEqual(record.test_name, 'test_foo')
+
+  def test_explicit_mode_group_teardown_runs_after_setup_failure(self):
+    """Explicit: group_teardown runs even if group_setup fails."""
+    cfg = self._make_config(entries=[{'group': 'g1', 'id': 'p1'}])
+    call_log = []
+
+    class MyTest(base_test.BaseTestClass):
+
+      def group_setup(self, devices):
+        call_log.append('group_setup')
+        raise Exception('setup failed')
+
+      def group_teardown(self, devices):
+        call_log.append('group_teardown')
+
+      def test_foo(self):
+        call_log.append('test_foo')
+
+    bt = MyTest(cfg)
+    bt.run(['test_foo'])
+    self.assertIn('group_setup', call_log)
+    self.assertNotIn('test_foo', call_log)
+    self.assertIn('group_teardown', call_log)
+
+  def test_explicit_mode_other_groups_continue_after_one_fails(self):
+    """Explicit: if one group's setup fails, other groups still run."""
+    cfg = self._make_config(entries=[
+        {'group': 'g1', 'id': 'p1'},
+        {'group': 'g2', 'id': 'p2'},
+    ])
+    call_log = []
+
+    class MyTest(base_test.BaseTestClass):
+
+      def group_setup(self, devices):
+        dev_id = self.current_device_id
+        call_log.append(f'group_setup_{dev_id}')
+        if dev_id == 'p1':
+          raise Exception('g1 setup failed')
+
+      def group_teardown(self, devices):
+        dev_id = self.current_device_id
+        call_log.append(f'group_teardown_{dev_id}')
+
+      def test_foo(self):
+        call_log.append(f'test_foo_{self.current_device_id}')
+
+    bt = MyTest(cfg)
+    bt.run(['test_foo'])
+    self.assertIn('test_foo_p2', call_log)
+    self.assertIn('group_teardown_p1', call_log)
+    self.assertIn('group_teardown_p2', call_log)
+
+  # =========================================================================
+  # synchronized_step
+  # =========================================================================
+
+  def test_synchronized_step_outside_context_raises_test_error(self):
+    """synchronized_step raises TestError with 'synchronized_step' in details
+    when called outside group_setup, group_teardown, or test methods."""
+    exc_seen = []
+
+    class MyTest(base_test.BaseTestClass):
+
+      def global_setup(self):
+        try:
+          self.synchronized_step('step1')
+        except signals.TestError as e:
+          exc_seen.append(e.details)
+
+      def test_foo(self):
+        pass
+
+    bt = MyTest(self.mock_test_cls_configs)
+    bt.run(['test_foo'])
+    self.assertTrue(exc_seen)
+    self.assertIn('synchronized_step', exc_seen[0])
+
+  def test_synchronized_step_negative_timeout_raises_value_error(self):
+    """synchronized_step raises ValueError for timeout < 0."""
+    exc_seen = []
+
+    class MyTest(base_test.BaseTestClass):
+
+      def group_setup(self, devices):
+        try:
+          self.synchronized_step('step1', timeout=-1)
+        except ValueError as e:
+          exc_seen.append(str(e))
+
+      def test_foo(self):
+        pass
+
+    cfg = self._make_config(entries=[{'id': 'dev1'}])
+    bt = MyTest(cfg)
+    bt.run(['test_foo'])
+    self.assertTrue(exc_seen)
+
+  def test_synchronized_step_zero_timeout_raises_test_error(self):
+    """synchronized_step raises TestError for timeout == 0."""
+    exc_seen = []
+
+    class MyTest(base_test.BaseTestClass):
+
+      def group_setup(self, devices):
+        try:
+          self.synchronized_step('step1', timeout=0)
+        except signals.TestError as e:
+          exc_seen.append(e.details)
+
+      def test_foo(self):
+        pass
+
+    cfg = self._make_config(entries=[{'id': 'dev1'}])
+    bt = MyTest(cfg)
+    bt.run(['test_foo'])
+    self.assertTrue(exc_seen)
+    self.assertIn('synchronized_step', exc_seen[0])
+
+  def test_synchronized_step_noop_in_group_setup(self):
+    """synchronized_step never blocks in group_setup."""
+    call_log = []
+
+    class MyTest(base_test.BaseTestClass):
+
+      def group_setup(self, devices):
+        self.synchronized_step('step1')
+        call_log.append('after_sync')
+
+      def test_foo(self):
+        pass
+
+    cfg = self._make_config(entries=[{'id': 'dev1'}, {'id': 'dev2'}])
+    bt = MyTest(cfg)
+    bt.run(['test_foo'])
+    self.assertIn('after_sync', call_log)
+
+  def test_synchronized_step_blocks_in_explicit_mode(self):
+    """synchronized_step blocks until all group participants arrive."""
+    cfg = self._make_config(entries=[
+        {'group': 'g1', 'id': 'p1'},
+        {'group': 'g1', 'id': 'p2'},
+    ])
+    arrived = []
+    lock = threading.Lock()
+
+    class MyTest(base_test.BaseTestClass):
+
+      def test_foo(self):
+        self.synchronized_step('barrier1')
+        with lock:
+          arrived.append(self.current_device_id)
+
+    bt = MyTest(cfg)
+    bt.run(['test_foo'])
+    self.assertEqual(sorted(arrived), ['p1', 'p2'])
+    self.assertEqual(len(bt.results.passed), 2)
+
+  def test_synchronized_step_timeout_raises_test_error(self):
+    """synchronized_step raises TestError containing 'synchronized_step' on
+    timeout."""
+    cfg = self._make_config(entries=[
+        {'group': 'g1', 'id': 'p1'},
+        {'group': 'g1', 'id': 'p2'},
+    ])
+    errors = []
+    lock = threading.Lock()
+
+    class MyTest(base_test.BaseTestClass):
+
+      def test_foo(self):
+        if self.current_device_id == 'p1':
+          try:
+            self.synchronized_step('barrier1', timeout=0.1)
+          except signals.TestError as e:
+            with lock:
+              errors.append(e.details)
+        # p2 never calls synchronized_step
+
+    bt = MyTest(cfg)
+    bt.run(['test_foo'])
+    self.assertTrue(errors)
+    self.assertIn('synchronized_step', errors[0])
+
+  def test_synchronized_context_syncs_on_entry(self):
+    """synchronized_context syncs on entry only."""
+    cfg = self._make_config(entries=[
+        {'group': 'g1', 'id': 'p1'},
+        {'group': 'g1', 'id': 'p2'},
+    ])
+    inside = []
+    lock = threading.Lock()
+
+    class MyTest(base_test.BaseTestClass):
+
+      def test_foo(self):
+        with self.synchronized_context('ctx1'):
+          with lock:
+            inside.append(self.current_device_id)
+
+    bt = MyTest(cfg)
+    bt.run(['test_foo'])
+    self.assertEqual(sorted(inside), ['p1', 'p2'])
+
+  def test_global_setup_error_records_under_global_setup(self):
+    """Error in global_setup is recorded under stage 'global_setup'."""
+
+    class MyTest(base_test.BaseTestClass):
+
+      def global_setup(self):
+        raise Exception('fail in global_setup')
+
+      def test_foo(self):
+        pass
+
+    bt = MyTest(self.mock_test_cls_configs)
+    bt.run(['test_foo'])
+    self.assertEqual(len(bt.results.error), 1)
+    self.assertEqual(bt.results.error[0].test_name, 'global_setup')
+
+  def test_global_teardown_runs_after_global_setup_failure(self):
+    """global_teardown always runs, even when global_setup fails."""
+    call_log = []
+
+    class MyTest(base_test.BaseTestClass):
+
+      def global_setup(self):
+        raise Exception('fail')
+
+      def global_teardown(self):
+        call_log.append('global_teardown')
+
+      def test_foo(self):
+        pass
+
+    bt = MyTest(self.mock_test_cls_configs)
+    bt.run(['test_foo'])
+    self.assertIn('global_teardown', call_log)

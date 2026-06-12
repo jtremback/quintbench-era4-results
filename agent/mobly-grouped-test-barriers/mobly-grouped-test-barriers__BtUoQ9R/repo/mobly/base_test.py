@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import collections
+import concurrent.futures
+import threading
 import contextlib
 import copy
 import functools
@@ -49,6 +51,20 @@ STAGE_NAME_CLEAN_UP = 'clean_up'
 ATTR_REPEAT_CNT = '_repeat_count'
 ATTR_MAX_RETRY_CNT = '_max_retry_count'
 ATTR_MAX_CONSEC_ERROR = '_max_consecutive_error'
+
+# Stage names for grouped execution
+STAGE_NAME_GLOBAL_SETUP = 'global_setup'
+STAGE_NAME_GLOBAL_TEARDOWN = 'global_teardown'
+STAGE_NAME_GROUP_SETUP = 'group_setup'
+STAGE_NAME_GROUP_TEARDOWN = 'group_teardown'
+
+# Execution modes for grouped tests
+_MODE_NO_ENTRIES = 'no_entries'
+_MODE_IMPLICIT = 'implicit'
+_MODE_EXPLICIT = 'explicit'
+
+# Sentinel for unset thread-local properties
+_UNSET = object()
 
 
 class Error(Exception):
@@ -176,7 +192,14 @@ class BaseTestClass:
   # test cases executions when there's no active test. However, since
   # it is safe for clients to call at any point during normal execution
   # of a Mobly test, we avoid using the `Optional` type hint for convenience.
-  current_test_info: runtime_test_info.RuntimeTestInfo
+  @property
+  def current_test_info(self):
+    """RuntimeTestInfo for the currently executing test/stage (thread-local)."""
+    return getattr(self._thread_local, '_current_test_info', None)
+
+  @current_test_info.setter
+  def current_test_info(self, value):
+    self._thread_local._current_test_info = value
 
   TAG = None
 
@@ -215,6 +238,13 @@ class BaseTestClass:
         class_name=self.TAG, controller_configs=configs.controller_configs
     )
     self.controller_configs = self._controller_manager.controller_configs
+    # Thread-local storage for grouped execution context.
+    self._thread_local = threading.local()
+    # Barrier synchronization for synchronized_step.
+    self._barriers = {}
+    self._barriers_lock = threading.Lock()
+    # Map of group_name -> participant count for barrier sizing.
+    self._group_participant_counts = {}
 
   def unpack_userparams(
       self, req_param_names=None, opt_param_names=None, **kwargs
@@ -447,9 +477,13 @@ class BaseTestClass:
     Implementation is optional.
     """
 
-  def _teardown_class(self):
+  def _teardown_class(self, _do_clean_up=True):
     """Proxy function to guarantee the base implementation of
     teardown_class is called.
+
+    Args:
+      _do_clean_up: bool, if True (default), calls _clean_up() after
+        teardown_class. Set to False when clean_up will be called separately.
     """
     stage_name = STAGE_NAME_TEARDOWN_CLASS
     record = records.TestResultRecord(stage_name, self.TAG)
@@ -481,7 +515,8 @@ class BaseTestClass:
             record.to_dict(), records.TestSummaryEntryType.RECORD
         )
     finally:
-      self._clean_up()
+      if _do_clean_up:
+        self._clean_up()
 
   def teardown_class(self):
     """Teardown function that will be called after all the selected tests in
@@ -491,6 +526,644 @@ class BaseTestClass:
 
     Implementation is optional.
     """
+
+  # =========================================================================
+  # Grouped execution hooks and synchronization
+  # =========================================================================
+
+  def global_setup(self):
+    """Setup function called once before any group or test runs.
+
+    Errors raised here record under 'global_setup', skip all tests, and
+    still run global_teardown.
+
+    Implementation is optional.
+    """
+
+  def global_teardown(self):
+    """Teardown function called once after all groups and tests finish.
+
+    Always runs, even if global_setup failed.
+
+    Implementation is optional.
+    """
+
+  def group_setup(self, devices):
+    """Setup function called once per group before its tests run.
+
+    Args:
+      devices: list, the device objects (or raw config entries) for this group.
+
+    Returns:
+      False to skip this group's tests; any other value (including None)
+      means setup succeeded. Raising an exception also skips the group.
+
+    Implementation is optional.
+    """
+
+  def group_teardown(self, devices):
+    """Teardown function called once per group after its tests finish.
+
+    Always runs for groups whose group_setup was called, even if tests failed.
+
+    Args:
+      devices: list, the device objects (or raw config entries) for this group.
+
+    Implementation is optional.
+    """
+
+  @property
+  def current_device(self):
+    """The device for the current execution context (thread-local).
+
+    Available only in group_setup, group_teardown, and test methods.
+    - In group_setup/group_teardown: the first device in the group.
+    - In explicit-mode tests: the executing participant's device.
+    - In implicit-mode tests: the first device.
+    - In no-entries mode: raises AttributeError.
+
+    Raises:
+      AttributeError: if called outside the allowed contexts.
+    """
+    d = getattr(self._thread_local, '_current_device', _UNSET)
+    if d is _UNSET:
+      raise AttributeError(
+          "'current_device' is not available in the current context. "
+          'It is only accessible in group_setup, group_teardown, and '
+          'test methods when controller configs have entries.'
+      )
+    return d
+
+  @property
+  def current_device_id(self):
+    """The device ID for the current execution context (thread-local).
+
+    Available only in group_setup, group_teardown, and test methods.
+
+    Raises:
+      AttributeError: if called outside the allowed contexts.
+    """
+    d = getattr(self._thread_local, '_current_device_id', _UNSET)
+    if d is _UNSET:
+      raise AttributeError(
+          "'current_device_id' is not available in the current context. "
+          'It is only accessible in group_setup, group_teardown, and '
+          'test methods when controller configs have entries.'
+      )
+    return d
+
+  def synchronized_step(self, name, timeout=None):
+    """Synchronizes all participants in the current group at a named point.
+
+    All participants in the group must call synchronized_step with the same
+    name before any of them can proceed past it.
+
+    In group_setup and group_teardown: always a no-op (never blocks).
+    In implicit or no-entries mode test methods: always a no-op.
+    In explicit mode test methods: blocks until all group participants arrive.
+
+    After all participants arrive, the barrier resets for potential reuse
+    with the same name.
+
+    Args:
+      name: str, identifier for this synchronization point.
+      timeout: float or None, maximum seconds to wait. None means no timeout.
+        Must be >= 0; 0 raises TestError immediately.
+
+    Raises:
+      ValueError: if timeout < 0.
+      signals.TestError: if called outside allowed contexts, if timeout == 0,
+        or if a timeout/error occurs while waiting. The error details always
+        include the substring 'synchronized_step'.
+      RuntimeError: if called outside allowed contexts in some code paths.
+    """
+    hook_type = getattr(self._thread_local, '_hook_type', None)
+    if hook_type not in ('group_setup', 'group_teardown', 'test_method'):
+      raise signals.TestError(
+          f"synchronized_step '{name}' can only be called from group_setup, "
+          f'group_teardown, or test methods. synchronized_step'
+      )
+
+    if timeout is not None and timeout < 0:
+      raise ValueError(
+          f'synchronized_step timeout must be >= 0, got {timeout!r}.'
+      )
+    if timeout == 0:
+      raise signals.TestError(
+          f"synchronized_step '{name}' failed: timeout=0 is not allowed. "
+          f'synchronized_step'
+      )
+
+    # In group_setup/group_teardown: never blocks.
+    if hook_type in ('group_setup', 'group_teardown'):
+      return
+
+    # In test_method: only block in explicit mode.
+    mode = getattr(self._thread_local, '_execution_mode', _MODE_NO_ENTRIES)
+    if mode != _MODE_EXPLICIT:
+      return
+
+    # Explicit mode: use a threading.Barrier for synchronization.
+    group = getattr(self._thread_local, '_current_group', None)
+    hook_name = getattr(self._thread_local, '_current_hook_name', None)
+    barrier_key = (id(self), group, hook_name, name)
+    n = self._group_participant_counts.get(group, 1)
+
+    with self._barriers_lock:
+      if barrier_key not in self._barriers:
+        self._barriers[barrier_key] = threading.Barrier(n)
+      barrier = self._barriers[barrier_key]
+
+    try:
+      barrier.wait(timeout=timeout)
+    except threading.BrokenBarrierError:
+      # Timed out or another thread aborted the barrier; release all waiters.
+      try:
+        barrier.abort()
+      except Exception:
+        pass
+      with self._barriers_lock:
+        if self._barriers.get(barrier_key) is barrier:
+          del self._barriers[barrier_key]
+      raise signals.TestError(
+          f"synchronized_step '{name}' failed: timed out or barrier was "
+          f'broken. synchronized_step'
+      )
+    except Exception as e:
+      try:
+        barrier.abort()
+      except Exception:
+        pass
+      with self._barriers_lock:
+        if self._barriers.get(barrier_key) is barrier:
+          del self._barriers[barrier_key]
+      raise signals.TestError(
+          f"synchronized_step '{name}' failed: {e}. synchronized_step"
+      )
+
+  @contextlib.contextmanager
+  def synchronized_context(self, name, timeout=None):
+    """Context manager that synchronizes participants on entry.
+
+    Calls synchronized_step on entry only. The body of the context runs
+    after all participants have reached the sync point.
+
+    Args:
+      name: str, identifier for this synchronization point.
+      timeout: float or None, maximum seconds to wait. See synchronized_step.
+
+    Raises:
+      Same as synchronized_step.
+    """
+    self.synchronized_step(name, timeout=timeout)
+    yield
+
+  def _get_controller_entries(self):
+    """Returns a flat list of all config entries from controller_configs.
+
+    Entries come from all values in controller_configs (each value is a list).
+    This provides the participant list for grouped execution.
+
+    Returns:
+      list, all config entries across all registered controller configs.
+    """
+    entries = []
+    for config_list in self.controller_configs.values():
+      if isinstance(config_list, (list, tuple)):
+        entries.extend(config_list)
+    return entries
+
+  def _detect_execution_mode(self, entries):
+    """Detects the execution mode based on config entries.
+
+    Grouped execution is only activated when entries contain participant-
+    specific keys ('group' or 'id'). Entries without these keys (e.g.,
+    standard device configs) use the legacy no-entries flow for backward
+    compatibility.
+
+    Args:
+      entries: list, the flat list of config entries.
+
+    Returns:
+      One of _MODE_NO_ENTRIES, _MODE_IMPLICIT, or _MODE_EXPLICIT.
+    """
+    if not entries:
+      return _MODE_NO_ENTRIES
+    # Check for explicit mode: any dict has 'group' key.
+    for entry in entries:
+      if isinstance(entry, dict) and 'group' in entry:
+        return _MODE_EXPLICIT
+    # Check for implicit mode: any entry has 'id' key, or any entry is
+    # a non-dict value (plain string/int treated as participant ID).
+    for entry in entries:
+      if not isinstance(entry, dict):
+        return _MODE_IMPLICIT
+      if 'id' in entry:
+        return _MODE_IMPLICIT
+    # All entries are dicts with neither 'group' nor 'id': treat as legacy.
+    return _MODE_NO_ENTRIES
+
+  def _build_participants(self, entries):
+    """Builds participant info list from config entries.
+
+    Args:
+      entries: list, the flat list of config entries.
+
+    Returns:
+      list of dicts, each with keys: 'group', 'id', 'entry'.
+    """
+    participants = []
+    for entry in entries:
+      if isinstance(entry, dict):
+        group = entry.get('group', 'default')
+        pid = entry.get('id', None)
+      else:
+        group = 'default'
+        pid = None
+      participants.append({'group': group, 'id': pid, 'entry': entry})
+    return participants
+
+  def _assign_devices(self, participants):
+    """Assigns device objects to participants if possible, else raw entries.
+
+    If the total number of registered controller objects matches the number
+    of entries, pairs them 1:1 (objects as devices). Otherwise uses raw
+    config entries.
+
+    Args:
+      participants: list of participant dicts from _build_participants.
+
+    Returns:
+      list, device objects or raw entries, one per participant.
+    """
+    all_objects = []
+    for objs in self._controller_manager._controller_objects.values():
+      all_objects.extend(objs)
+
+    if len(all_objects) == len(participants):
+      return list(all_objects)
+    return [p['entry'] for p in participants]
+
+  def _global_setup(self):
+    """Internal proxy for global_setup. Records errors under 'global_setup'.
+
+    Returns:
+      self.results if global_setup failed (signals skip); None on success.
+    """
+    stage_name = STAGE_NAME_GLOBAL_SETUP
+    record = records.TestResultRecord(stage_name, self.TAG)
+    record.test_begin()
+    self.current_test_info = runtime_test_info.RuntimeTestInfo(
+        stage_name, self.log_path, record
+    )
+    expects.recorder.reset_internal_states(record)
+    try:
+      with self._log_test_stage(stage_name):
+        self.global_setup()
+    except signals.TestAbortSignal:
+      raise
+    except Exception as e:
+      logging.exception('Error in %s#global_setup.', self.TAG)
+      record.test_error(e)
+      self.results.add_class_error(record)
+      self._exec_procedure_func(self._on_fail, record)
+      record.update_record()
+      self.summary_writer.dump(
+          record.to_dict(), records.TestSummaryEntryType.RECORD
+      )
+      self._skip_remaining_tests(e)
+      return self.results
+    if expects.recorder.has_error:
+      self._exec_procedure_func(self._on_fail, record)
+      record.test_error()
+      record.update_record()
+      self.summary_writer.dump(
+          record.to_dict(), records.TestSummaryEntryType.RECORD
+      )
+      self.results.add_class_error(record)
+      self._skip_remaining_tests(record.termination_signal.exception)
+      return self.results
+    return None  # Success
+
+  def _global_teardown(self):
+    """Internal proxy for global_teardown. Always calls _clean_up afterward."""
+    stage_name = STAGE_NAME_GLOBAL_TEARDOWN
+    record = records.TestResultRecord(stage_name, self.TAG)
+    record.test_begin()
+    self.current_test_info = runtime_test_info.RuntimeTestInfo(
+        stage_name, self.log_path, record
+    )
+    expects.recorder.reset_internal_states(record)
+    try:
+      with self._log_test_stage(stage_name):
+        self.global_teardown()
+    except signals.TestAbortAll as e:
+      setattr(e, 'results', self.results)
+      raise
+    except Exception as e:
+      logging.exception('Error encountered in %s.', stage_name)
+      record.test_error(e)
+      record.update_record()
+      self.results.add_class_error(record)
+      self.summary_writer.dump(
+          record.to_dict(), records.TestSummaryEntryType.RECORD
+      )
+    else:
+      if expects.recorder.has_error:
+        record.test_error()
+        record.update_record()
+        self.results.add_class_error(record)
+        self.summary_writer.dump(
+            record.to_dict(), records.TestSummaryEntryType.RECORD
+        )
+    finally:
+      self._clean_up()
+
+  def _run_group_setup_phase(self, devices, group_name):
+    """Runs group_setup for a group.
+
+    Args:
+      devices: list, the devices for this group.
+      group_name: str, the group identifier.
+
+    Returns:
+      True if setup succeeded; False if it failed or returned False.
+    """
+    stage_name = STAGE_NAME_GROUP_SETUP
+    record = records.TestResultRecord(stage_name, self.TAG)
+    record.test_begin()
+    self.current_test_info = runtime_test_info.RuntimeTestInfo(
+        stage_name, self.log_path, record
+    )
+    expects.recorder.reset_internal_states(record)
+    result = None
+    try:
+      with self._log_test_stage(stage_name):
+        result = self.group_setup(devices)
+    except signals.TestAbortSignal:
+      raise
+    except Exception as e:
+      logging.exception(
+          'Error in %s#group_setup for group %r.', self.TAG, group_name
+      )
+      record.test_error(e)
+      self.results.add_class_error(record)
+      record.update_record()
+      self.summary_writer.dump(
+          record.to_dict(), records.TestSummaryEntryType.RECORD
+      )
+      return False
+    if expects.recorder.has_error:
+      record.test_error()
+      record.update_record()
+      self.summary_writer.dump(
+          record.to_dict(), records.TestSummaryEntryType.RECORD
+      )
+      self.results.add_class_error(record)
+      return False
+    if result is False:
+      return False
+    return True
+
+  def _run_group_teardown_phase(self, devices, group_name):
+    """Runs group_teardown for a group. Always runs, even if setup/tests fail.
+
+    Args:
+      devices: list, the devices for this group.
+      group_name: str, the group identifier.
+    """
+    stage_name = STAGE_NAME_GROUP_TEARDOWN
+    record = records.TestResultRecord(stage_name, self.TAG)
+    record.test_begin()
+    self.current_test_info = runtime_test_info.RuntimeTestInfo(
+        stage_name, self.log_path, record
+    )
+    expects.recorder.reset_internal_states(record)
+    try:
+      with self._log_test_stage(stage_name):
+        self.group_teardown(devices)
+    except signals.TestAbortAll as e:
+      setattr(e, 'results', self.results)
+      raise
+    except Exception as e:
+      logging.exception(
+          'Error in %s#group_teardown for group %r.', self.TAG, group_name
+      )
+      record.test_error(e)
+      record.update_record()
+      self.results.add_class_error(record)
+      self.summary_writer.dump(
+          record.to_dict(), records.TestSummaryEntryType.RECORD
+      )
+    else:
+      if expects.recorder.has_error:
+        record.test_error()
+        record.update_record()
+        self.results.add_class_error(record)
+        self.summary_writer.dump(
+            record.to_dict(), records.TestSummaryEntryType.RECORD
+        )
+
+  def _set_group_context(self, device, device_id, group_name, hook_type,
+                         execution_mode):
+    """Sets up thread-local context for a group phase or test method.
+
+    Args:
+      device: the current device (or _UNSET to clear).
+      device_id: the current device ID (or _UNSET to clear).
+      group_name: str or None, the current group name.
+      hook_type: str, one of 'group_setup', 'group_teardown', 'test_method',
+        or None to clear.
+      execution_mode: str, the execution mode constant.
+    """
+    self._thread_local._current_device = device
+    self._thread_local._current_device_id = device_id
+    self._thread_local._current_group = group_name
+    self._thread_local._hook_type = hook_type
+    self._thread_local._execution_mode = execution_mode
+
+  def _clear_group_context(self):
+    """Clears group-specific thread-local context."""
+    self._thread_local._current_device = _UNSET
+    self._thread_local._current_device_id = _UNSET
+    self._thread_local._current_group = None
+    self._thread_local._hook_type = None
+    self._thread_local._execution_mode = _MODE_NO_ENTRIES
+
+  def _run_implicit_mode(self, tests, participants, devices):
+    """Runs tests in implicit mode (one default group, all devices).
+
+    Args:
+      tests: list of (test_name, test_method) tuples.
+      participants: list of participant dicts from _build_participants.
+      devices: list of devices/entries assigned to participants.
+    """
+    group_name = 'default'
+    first_device = devices[0] if devices else _UNSET
+    first_id = participants[0]['id'] if participants else _UNSET
+
+    # Set context for group_setup.
+    self._set_group_context(
+        device=first_device,
+        device_id=first_id,
+        group_name=group_name,
+        hook_type='group_setup',
+        execution_mode=_MODE_IMPLICIT,
+    )
+    group_ok = self._run_group_setup_phase(devices, group_name)
+
+    try:
+      if group_ok:
+        # Set context for test methods.
+        self._set_group_context(
+            device=first_device,
+            device_id=first_id,
+            group_name=group_name,
+            hook_type='test_method',
+            execution_mode=_MODE_IMPLICIT,
+        )
+        for test_name, test_method in tests:
+          self._thread_local._current_hook_name = test_name
+          max_consecutive_error = getattr(
+              test_method, ATTR_MAX_CONSEC_ERROR, 0
+          )
+          repeat_count = getattr(test_method, ATTR_REPEAT_CNT, 0)
+          max_retry_count = getattr(test_method, ATTR_MAX_RETRY_CNT, 0)
+          if max_retry_count:
+            self._exec_one_test_with_retry(
+                test_name, test_method, max_retry_count
+            )
+          elif repeat_count:
+            self._exec_one_test_with_repeat(
+                test_name, test_method, repeat_count, max_consecutive_error
+            )
+          else:
+            self.exec_one_test(test_name, test_method)
+    finally:
+      # group_teardown always runs.
+      self._set_group_context(
+          device=first_device,
+          device_id=first_id,
+          group_name=group_name,
+          hook_type='group_teardown',
+          execution_mode=_MODE_IMPLICIT,
+      )
+      self._run_group_teardown_phase(devices, group_name)
+      self._clear_group_context()
+
+  def _run_participant_explicit(self, tests, participant, group_name):
+    """Runs all tests for one participant in explicit mode (worker thread).
+
+    Args:
+      tests: list of (test_name, test_method) tuples.
+      participant: dict with keys 'device' and 'id'.
+      group_name: str, the group this participant belongs to.
+    """
+    device = participant['device']
+    device_id = participant['id']
+    self._set_group_context(
+        device=device,
+        device_id=device_id,
+        group_name=group_name,
+        hook_type='test_method',
+        execution_mode=_MODE_EXPLICIT,
+    )
+    for test_name, test_method in tests:
+      self._thread_local._current_hook_name = test_name
+      max_consecutive_error = getattr(test_method, ATTR_MAX_CONSEC_ERROR, 0)
+      repeat_count = getattr(test_method, ATTR_REPEAT_CNT, 0)
+      max_retry_count = getattr(test_method, ATTR_MAX_RETRY_CNT, 0)
+      if max_retry_count:
+        self._exec_one_test_with_retry(
+            test_name, test_method, max_retry_count
+        )
+      elif repeat_count:
+        self._exec_one_test_with_repeat(
+            test_name, test_method, repeat_count, max_consecutive_error
+        )
+      else:
+        self.exec_one_test(test_name, test_method)
+
+  def _run_explicit_mode(self, tests, participants, devices):
+    """Runs tests in explicit mode (grouped by 'group' key, concurrent).
+
+    Args:
+      tests: list of (test_name, test_method) tuples.
+      participants: list of participant dicts from _build_participants.
+      devices: list of devices/entries assigned to participants.
+    """
+    # Build group -> [{device, id}] mapping preserving order.
+    groups = {}
+    for i, p in enumerate(participants):
+      g = p['group']
+      if g not in groups:
+        groups[g] = []
+      groups[g].append({'device': devices[i], 'id': p['id']})
+
+    # Store participant counts for barrier sizing.
+    for g, gps in groups.items():
+      self._group_participant_counts[g] = len(gps)
+
+    abort_all_exc = None
+
+    for group_name, group_participants in groups.items():
+      if abort_all_exc is not None:
+        break
+      group_devices = [gp['device'] for gp in group_participants]
+      first_device = group_devices[0]
+      first_id = group_participants[0]['id']
+
+      # group_setup runs in the main thread.
+      self._set_group_context(
+          device=first_device,
+          device_id=first_id,
+          group_name=group_name,
+          hook_type='group_setup',
+          execution_mode=_MODE_EXPLICIT,
+      )
+      group_ok = self._run_group_setup_phase(group_devices, group_name)
+
+      try:
+        if group_ok:
+          # Run all participants' tests concurrently.
+          with concurrent.futures.ThreadPoolExecutor(
+              max_workers=len(group_participants)
+          ) as executor:
+            futures = {
+                executor.submit(
+                    self._run_participant_explicit,
+                    tests,
+                    gp,
+                    group_name,
+                ): gp
+                for gp in group_participants
+            }
+            for future in concurrent.futures.as_completed(futures):
+              try:
+                future.result()
+              except signals.TestAbortAll as e:
+                abort_all_exc = e
+              except signals.TestAbortClass:
+                pass  # Participant already handled test recording
+              except Exception:
+                logging.exception(
+                    'Unexpected error in participant test run for group %r.',
+                    group_name,
+                )
+      finally:
+        # group_teardown always runs, in the main thread.
+        self._set_group_context(
+            device=first_device,
+            device_id=first_id,
+            group_name=group_name,
+            hook_type='group_teardown',
+            execution_mode=_MODE_EXPLICIT,
+        )
+        self._run_group_teardown_phase(group_devices, group_name)
+        self._clear_group_context()
+
+    if abort_all_exc is not None:
+      raise abort_all_exc
 
   @contextlib.contextmanager
   def _log_test_stage(self, stage_name):
@@ -1073,6 +1746,10 @@ class BaseTestClass:
     3. All function that matches test method naming convention in the test
        class.
 
+    When controller_configs has entries, grouped execution is used:
+    - Implicit mode: one default group, group_setup/teardown called once.
+    - Explicit mode: multiple groups, tests run concurrently per participant.
+
     Args:
       test_names: A list of string that are test method names requested in
         cmd line.
@@ -1099,25 +1776,48 @@ class BaseTestClass:
         records.TestSummaryEntryType.TEST_NAME_LIST,
     )
     tests = self._get_test_methods(test_names)
+
+    # Determine execution mode from controller configs.
+    entries = self._get_controller_entries()
+    mode = self._detect_execution_mode(entries)
+
     try:
-      setup_class_result = self._setup_class()
-      if setup_class_result:
-        return setup_class_result
-      # Run tests in order.
-      for test_name, test_method in tests:
-        max_consecutive_error = getattr(test_method, ATTR_MAX_CONSEC_ERROR, 0)
-        repeat_count = getattr(test_method, ATTR_REPEAT_CNT, 0)
-        max_retry_count = getattr(test_method, ATTR_MAX_RETRY_CNT, 0)
-        if max_retry_count:
-          self._exec_one_test_with_retry(
-              test_name, test_method, max_retry_count
+      # global_setup always runs first.
+      global_setup_result = self._global_setup()
+      if global_setup_result:
+        return global_setup_result
+
+      if mode == _MODE_NO_ENTRIES:
+        # Original flow: setup_class -> tests -> teardown_class.
+        setup_class_result = self._setup_class()
+        if setup_class_result:
+          return setup_class_result
+        # Run tests in order.
+        for test_name, test_method in tests:
+          max_consecutive_error = getattr(
+              test_method, ATTR_MAX_CONSEC_ERROR, 0
           )
-        elif repeat_count:
-          self._exec_one_test_with_repeat(
-              test_name, test_method, repeat_count, max_consecutive_error
-          )
-        else:
-          self.exec_one_test(test_name, test_method)
+          repeat_count = getattr(test_method, ATTR_REPEAT_CNT, 0)
+          max_retry_count = getattr(test_method, ATTR_MAX_RETRY_CNT, 0)
+          if max_retry_count:
+            self._exec_one_test_with_retry(
+                test_name, test_method, max_retry_count
+            )
+          elif repeat_count:
+            self._exec_one_test_with_repeat(
+                test_name, test_method, repeat_count, max_consecutive_error
+            )
+          else:
+            self.exec_one_test(test_name, test_method)
+      else:
+        # Grouped execution mode.
+        participants = self._build_participants(entries)
+        devices = self._assign_devices(participants)
+        if mode == _MODE_IMPLICIT:
+          self._run_implicit_mode(tests, participants, devices)
+        else:  # _MODE_EXPLICIT
+          self._run_explicit_mode(tests, participants, devices)
+
       return self.results
     except signals.TestAbortClass as e:
       e.details = 'Test class aborted due to: %s' % e.details
@@ -1131,10 +1831,24 @@ class BaseTestClass:
       setattr(e, 'results', self.results)
       raise e
     finally:
-      self._teardown_class()
+      # Ensure global_teardown (and _clean_up) always runs.
+      # In no-entries mode: also run teardown_class first.
+      # If teardown_class raises, store the exception and re-raise after
+      # global_teardown finishes.
+      _teardown_exc = None
+      if mode == _MODE_NO_ENTRIES:
+        try:
+          # _do_clean_up=False: _clean_up will be called by _global_teardown.
+          self._teardown_class(_do_clean_up=False)
+        except BaseException as _exc:
+          _teardown_exc = _exc
+      # global_teardown always runs last and calls _clean_up.
+      self._global_teardown()
       logging.info(
           'Summary for test class %s: %s', self.TAG, self.results.summary_str()
       )
+      if _teardown_exc is not None:
+        raise _teardown_exc
 
   def _clean_up(self):
     """The final stage of a test class execution."""
