@@ -154,6 +154,8 @@ export default class Prompt<TValue> {
 				this._setUserInput(this.opts.initialUserInput, true);
 			}
 
+				this.emit('beforePrompt');
+
 			this.input.on('keypress', this.onKeypress);
 			setRawMode(this.input, true);
 			this.output.on('resize', this.render);
@@ -331,3 +333,4 @@ export default class Prompt<TValue> {
 		this._prevFrame = frame;
 	}
 }
+

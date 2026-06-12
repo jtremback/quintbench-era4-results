@@ -1,4 +1,4 @@
-export type { AutocompleteOptions } from './prompts/autocomplete.js';
+export type { AutocompleteOptions, AsyncOptionsResolver } from './prompts/autocomplete.js';
 export { default as AutocompletePrompt } from './prompts/autocomplete.js';
 export type { ConfirmOptions } from './prompts/confirm.js';
 export { default as ConfirmPrompt } from './prompts/confirm.js';
@@ -22,3 +22,4 @@ export type { ClackState as State } from './types.js';
 export { block, getColumns, getRows, isCancel, wrapTextWithPrefix } from './utils/index.js';
 export type { ClackSettings } from './utils/settings.js';
 export { settings, updateSettings } from './utils/settings.js';
+
