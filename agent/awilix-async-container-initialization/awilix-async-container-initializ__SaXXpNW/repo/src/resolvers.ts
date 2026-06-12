@@ -46,6 +46,12 @@ export interface BuildResolver<T> extends Resolver<T>, BuildResolverOptions<T> {
   proxy(): this
   classic(): this
   inject(injector: InjectorFunction): this
+  /**
+   * Registers an async initializer function for this service.
+   * The function is called by container.initialize() after the instance is resolved.
+   * If the function returns a non-undefined value, it replaces the cached instance.
+   */
+  initializer(fn: Initializer<T>): this
 }
 
 /**
@@ -67,7 +73,16 @@ export interface DisposableResolver<T>
 /**
  * Disposer function type.
  */
+
 export type Disposer<T> = (value: T) => any | Promise<any>
+
+/**
+ * Async initializer function type.
+ * Receives the resolved instance, may return a replacement instance.
+ */
+export type Initializer<T> = (
+  instance: T,
+) => Promise<T | void | undefined> | T | void | undefined
 
 /**
  * The options when registering a class, function or value.
@@ -107,6 +122,11 @@ export interface BuildResolverOptions<T>
    * Injector function to provide additional parameters.
    */
   injector?: InjectorFunction
+  /**
+   * Optional async initializer function called by container.initialize().
+   * Receives the resolved instance and may return a replacement.
+   */
+  initializerFn?: Initializer<T>
 }
 
 /**
@@ -170,6 +190,7 @@ export function asFunction<T>(
   const resolve = generateResolve(fn)
   const result = {
     resolve,
+    _fn: fn,
     ...opts,
   }
 
@@ -215,6 +236,7 @@ export function asClass<T = object>(
     createBuildResolver({
       ...opts,
       resolve,
+      _type: Type,
     }),
   )
 }
@@ -268,9 +290,17 @@ export function createBuildResolver<T, B extends Resolver<T>>(
     })
   }
 
+  function initializer(this: any, fn: Initializer<T>) {
+    return createBuildResolver({
+      ...this,
+      initializerFn: fn,
+    })
+  }
+
   return updateResolver(obj, {
     setLifetime,
     inject,
+    initializer,
     transient: partial(setLifetime, Lifetime.TRANSIENT),
     scoped: partial(setLifetime, Lifetime.SCOPED),
     singleton: partial(setLifetime, Lifetime.SINGLETON),

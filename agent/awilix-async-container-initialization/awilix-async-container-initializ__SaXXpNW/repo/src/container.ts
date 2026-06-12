@@ -1,5 +1,7 @@
 import * as util from 'util'
 import {
+  AwilixInitializationError,
+  AwilixNotInitializedError,
   AwilixRegistrationError,
   AwilixResolutionError,
   AwilixTypeError,
@@ -21,6 +23,7 @@ import {
   asClass,
   asFunction,
 } from './resolvers'
+import { parseParameterList } from './param-parser'
 import { isClass, last, nameValueToObject } from './utils'
 
 /**
@@ -135,6 +138,17 @@ export interface AwilixContainer<Cradle extends object = any> {
     opts?: BuildResolverOptions<T>,
   ): T
   /**
+   * Initializes all registered services that have an initializer function,
+   * respecting the dependency graph by processing them in topological order (levels).
+   * Services at the same level are initialized in parallel up to `concurrency` limit.
+   *
+   * On failure, already-initialized services are disposed in reverse initialization order.
+   * This method is idempotent: calling it multiple times after success returns immediately.
+   *
+   * @throws {AwilixInitializationError} if any initializer throws/rejects
+   */
+  initialize(options?: InitializeOptions): Promise<InitializeResult>
+  /**
    * Disposes this container and it's children, calling the disposer
    * on all disposable registrations and clearing the cache.
    * Only applies to registrations with `SCOPED` or `SINGLETON` lifetime.
@@ -199,6 +213,45 @@ export interface ContainerOptions {
  */
 export type RegistrationHash = Record<string | symbol | number, Resolver<any>>
 
+/**
+ * Options for the initialize() method.
+ */
+export interface InitializeOptions {
+  /**
+   * Maximum number of parallel initializations within a single level.
+   * Defaults to unlimited.
+   */
+  concurrency?: number
+}
+
+/**
+ * Per-service initialization metrics.
+ */
+export interface ServiceInitMetrics {
+  /**
+   * Time taken in milliseconds to initialize the service.
+   */
+  duration: number
+  /**
+   * Dependency level the service was initialized at (0 = no deps with initializers).
+   */
+  level: number
+}
+
+/**
+ * Result of a successful container.initialize() call.
+ */
+export interface InitializeResult {
+  /**
+   * Total duration of the initialization in milliseconds.
+   */
+  totalDuration: number
+  /**
+   * Per-service initialization metrics, keyed by service name.
+   */
+  metrics: Record<string, ServiceInitMetrics>
+}
+
 export type ResolutionStack = Array<{
   name: string | symbol
   lifetime: LifetimeType
@@ -213,6 +266,12 @@ const FAMILY_TREE = Symbol('familyTree')
  * Roll Up Registrations symbol.
  */
 const ROLL_UP_REGISTRATIONS = Symbol('rollUpRegistrations')
+
+/**
+ * Symbols for exposing initialization state across scoped containers.
+ */
+const INIT_SVCS_SYMBOL = Symbol('initializedServices')
+const INIT_NOW_SYMBOL = Symbol('initializingNow')
 
 /**
  * The string representation when calling toString.
@@ -260,6 +319,17 @@ function createContainerInternal<
 
   // Internal registration store for this container.
   const registrations: RegistrationHash = {}
+
+  // ── Initialization state ──────────────────────────────────────────────────
+  // Tracks the lifecycle of container.initialize()
+  let initStatus: 'idle' | 'done' | 'failed' = 'idle'
+  // Services whose initializer has been successfully called
+  const initializedServices = new Set<string | symbol>()
+  // Services currently being resolved inside initialize() (bypass init-check)
+  const initializingNow = new Set<string | symbol>()
+  // Cached result from a successful initialize() call (for idempotency)
+  let cachedInitResult: InitializeResult | null = null
+  // ─────────────────────────────────────────────────────────────────────────
 
   /**
    * The `Proxy` that is passed to functions so they can resolve their dependencies without
@@ -336,9 +406,12 @@ function createContainerInternal<
     resolve,
     hasRegistration,
     dispose,
+    initialize,
     getRegistration,
     [util.inspect.custom]: inspect,
     [ROLL_UP_REGISTRATIONS!]: rollUpRegistrations,
+    [INIT_SVCS_SYMBOL]: initializedServices,
+    [INIT_NOW_SYMBOL]: initializingNow,
     get registrations() {
       return rollUpRegistrations()
     },
@@ -488,6 +561,32 @@ function createContainerInternal<
           resolutionStack,
           'Cyclic dependencies detected.',
         )
+      }
+
+      // Check if a service with an initializer is being resolved before initialize() ran.
+      // We must check the container that "owns" the service's cache (singleton → root,
+      // scoped → current container).
+      if (resolver && (resolver as any).initializerFn) {
+        const lifetime = resolver.lifetime || Lifetime.TRANSIENT
+        // Only enforce the check for non-transient lifetimes; transients are resolved fresh
+        // every time and don't participate in the initialization phase.
+        if (lifetime !== Lifetime.TRANSIENT) {
+          const ownerContainer =
+            lifetime === Lifetime.SINGLETON ? rootContainer : container
+          const ownerInitSvcs = (ownerContainer as any)[
+            INIT_SVCS_SYMBOL
+          ] as Set<string | symbol>
+          const ownerInitNow = (ownerContainer as any)[
+            INIT_NOW_SYMBOL
+          ] as Set<string | symbol>
+          if (
+            ownerInitSvcs &&
+            !ownerInitSvcs.has(name) &&
+            !(ownerInitNow && ownerInitNow.has(name))
+          ) {
+            throw new AwilixNotInitializedError(name)
+          }
+        }
       }
 
       // Used in JSON.stringify.
@@ -700,6 +799,258 @@ function createContainerInternal<
       realLoadModules(_loadModulesDeps, globPatterns, opts)
       return container
     }
+  }
+
+  /**
+   * Runs all registered initializer functions in dependency-level order.
+   *
+   * Design mirrors the Quint model:
+   * - level ordering:   services at level N+1 wait for level N to finish
+   * - within a level:   parallel up to `concurrency`
+   * - on failure:       in-flight services at the failing level are allowed to
+   *                     complete before rollback begins
+   * - rollback:         dispose already-initialized services in reverse order;
+   *                     errors from disposers are swallowed
+   * - idempotent:       repeated calls after success return immediately
+   * - graph errors:     circular-dep errors from graph construction do NOT
+   *                     transition the container into 'failed' state
+   */
+  async function initialize(
+    opts: InitializeOptions = {},
+  ): Promise<InitializeResult> {
+    // ── Idempotency / state guards ─────────────────────────────────────────
+    if (initStatus === 'done') {
+      return cachedInitResult!
+    }
+    if (initStatus === 'failed') {
+      throw new Error(
+        `Cannot re-initialize: container initialization previously failed.`,
+      )
+    }
+
+    // ── Step 1: Find all own services that have initializer functions ──────
+    // We only look at THIS container's own registrations so scoped containers
+    // initialize their own scoped services and leave parent singletons alone.
+    const initializableNames = Object.keys(registrations).filter(
+      (n) => !!(registrations[n] as any)?.initializerFn,
+    )
+
+    if (initializableNames.length === 0) {
+      initStatus = 'done'
+      cachedInitResult = { totalDuration: 0, metrics: {} }
+      return cachedInitResult
+    }
+
+    // ── Step 2: Build dependency graph (graph errors don't set initStatus) ─
+    const allRegs = rollUpRegistrations()
+    const initSet = new Set(initializableNames)
+
+    // Per service: which OTHER initializable-in-this-scope services does it depend on?
+    const depMap = new Map<string, string[]>()
+    for (const name of initializableNames) {
+      const resolver = registrations[name] as any
+      // _fn (asFunction) or _type (asClass) stores the original target for dep extraction
+      const target: Function | undefined = resolver._type ?? resolver._fn
+      let paramNames: string[] = []
+      if (target) {
+        const parsed = parseDependencies(target)
+        paramNames = parsed.map((p) => p.name).filter((n) => initSet.has(n))
+      }
+      depMap.set(name, paramNames)
+    }
+
+    // Cycle detection (DFS) — throws AwilixResolutionError but does NOT set initStatus
+    const visiting = new Set<string>()
+    const visitDone = new Set<string>()
+    function detectCycle(name: string): void {
+      if (visitDone.has(name)) return
+      if (visiting.has(name)) {
+        throw new AwilixResolutionError(name, [], 'Circular dependency detected during initialization graph construction.')
+      }
+      visiting.add(name)
+      for (const dep of depMap.get(name) ?? []) {
+        detectCycle(dep)
+      }
+      visiting.delete(name)
+      visitDone.add(name)
+    }
+    for (const name of initializableNames) {
+      detectCycle(name)
+    }
+
+    // Compute level for each service (memoised recursion)
+    const levelCache = new Map<string, number>()
+    function getLevel(name: string): number {
+      const cached = levelCache.get(name)
+      if (cached !== undefined) return cached
+      const deps = depMap.get(name) ?? []
+      const level =
+        deps.length === 0 ? 0 : Math.max(...deps.map(getLevel)) + 1
+      levelCache.set(name, level)
+      return level
+    }
+    for (const name of initializableNames) getLevel(name)
+
+    // Group into ordered level buckets
+    const maxLevel = Math.max(...Array.from(levelCache.values()), -1)
+    const levelBuckets: string[][] = []
+    for (let i = 0; i <= maxLevel; i++) {
+      levelBuckets.push(initializableNames.filter((n) => levelCache.get(n) === i))
+    }
+
+    // ── Step 3: Run initializers level by level ────────────────────────────
+    // We only flip initStatus to 'failed' when an actual initializer throws.
+    const concurrency = opts.concurrency ?? Infinity
+    const metrics: Record<string, ServiceInitMetrics> = {}
+    // Tracks the order services were successfully initialized (for rollback)
+    const initializedOrder: string[] = []
+    const globalStart = Date.now()
+
+    for (const levelServices of levelBuckets) {
+      const levelNum = levelBuckets.indexOf(levelServices)
+      let firstFailure: { name: string; cause: Error } | undefined
+
+      await runWithConcurrency(levelServices, concurrency, async (name) => {
+        // Don't START new services once a failure in this level has been recorded.
+        // (In-flight services that already started continue to completion.)
+        if (firstFailure != null) return
+
+        const svcStart = Date.now()
+        const resolver = allRegs[name] as any
+        const initFn: (instance: any) => Promise<any> | any = resolver.initializerFn
+
+        // Mark this service as "currently initializing" so the resolve() check
+        // lets it through before its initializer is complete.
+        initializingNow.add(name)
+        try {
+          // Resolve the underlying instance (constructor/factory runs here)
+          const instance = container.resolve(name)
+
+          // Call the user-supplied initializer
+          const replacement = await Promise.resolve(initFn(instance))
+
+          // If the initializer returned a non-nullish replacement, update the cache
+          if (replacement !== undefined && replacement !== null) {
+            const lifetime = resolver.lifetime ?? Lifetime.TRANSIENT
+            if (lifetime === Lifetime.SINGLETON) {
+              rootContainer.cache.set(name, { resolver, value: replacement })
+            } else {
+              container.cache.set(name, { resolver, value: replacement })
+            }
+          }
+
+          // Mark as successfully initialized
+          initializingNow.delete(name)
+          initializedServices.add(name)
+          initializedOrder.push(name)
+
+          metrics[name] = {
+            duration: Date.now() - svcStart,
+            level: levelNum,
+          }
+        } catch (err) {
+          initializingNow.delete(name)
+          if (!firstFailure) {
+            firstFailure = { name, cause: err as Error }
+          }
+          // Do NOT rethrow – let in-flight peers complete before rollback.
+        }
+      })
+
+      if (firstFailure != null) {
+        // All in-flight services at this level have now completed.
+        // Rollback: dispose already-initialized services in reverse order.
+        initStatus = 'failed'
+        await rollbackServices(initializedOrder, allRegs)
+        throw new AwilixInitializationError(
+          firstFailure.name,
+          firstFailure.cause,
+        )
+      }
+    }
+
+    initStatus = 'done'
+    cachedInitResult = {
+      totalDuration: Date.now() - globalStart,
+      metrics,
+    }
+    return cachedInitResult
+  }
+
+  /**
+   * Runs `fn` on each item with at most `limit` concurrent executions.
+   * Waits for ALL items (including in-flight ones) to settle before resolving.
+   * Items that haven't started yet check the provided guard via fn's own logic.
+   */
+  async function runWithConcurrency<T>(
+    items: T[],
+    limit: number,
+    fn: (item: T) => Promise<void>,
+  ): Promise<void> {
+    if (items.length === 0) return
+    const effectiveLimit = Math.min(limit, items.length)
+    let index = 0
+
+    async function worker(): Promise<void> {
+      while (index < items.length) {
+        const i = index++
+        if (i >= items.length) break
+        await fn(items[i])
+      }
+    }
+
+    const workers: Promise<void>[] = []
+    for (let w = 0; w < effectiveLimit; w++) {
+      workers.push(worker())
+    }
+    await Promise.all(workers)
+  }
+
+  /**
+   * Disposes already-initialized services in reverse initialization order.
+   * Errors from disposers are swallowed so they don't override the original error.
+   */
+  async function rollbackServices(
+    initializedOrder: string[],
+    allRegs: RegistrationHash,
+  ): Promise<void> {
+    for (let i = initializedOrder.length - 1; i >= 0; i--) {
+      const name = initializedOrder[i]
+      const resolver = allRegs[name] as DisposableResolver<any>
+      if (resolver?.dispose) {
+        // Try to get the cached instance to pass to the disposer
+        const cacheEntry =
+          container.cache.get(name) ?? rootContainer.cache.get(name)
+        if (cacheEntry) {
+          try {
+            await Promise.resolve(resolver.dispose(cacheEntry.value))
+          } catch {
+            // Suppress disposer errors — original error takes precedence
+          }
+        }
+      }
+      // Remove from initializedServices so further resolves throw
+      initializedServices.delete(name)
+      // Remove from caches
+      container.cache.delete(name)
+      rootContainer.cache.delete(name)
+    }
+  }
+
+  /**
+   * Parses the dependency parameter names from a function or class.
+   * Follows the prototype chain for classes without explicit constructors.
+   */
+  function parseDependencies(fn: Function): Array<{ name: string; optional: boolean }> {
+    const result = parseParameterList(fn.toString())
+    if (!result) {
+      const parent = Object.getPrototypeOf(fn)
+      if (typeof parent === 'function' && parent !== Function.prototype) {
+        return parseDependencies(parent)
+      }
+      return []
+    }
+    return result
   }
 
   /**

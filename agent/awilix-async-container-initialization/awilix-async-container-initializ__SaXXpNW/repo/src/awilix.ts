@@ -4,13 +4,18 @@ export {
   type CacheEntry,
   type ClassOrFunctionReturning,
   type FunctionReturning,
+  type InitializeOptions,
+  type InitializeResult,
   type NameAndRegistrationPair,
   type RegistrationHash,
   type ResolveOptions,
+  type ServiceInitMetrics,
   createContainer,
 } from './container'
 export {
   AwilixError,
+  AwilixInitializationError,
+  AwilixNotInitializedError,
   AwilixRegistrationError,
   AwilixResolutionError,
   AwilixTypeError,
@@ -26,6 +31,7 @@ export {
 export {
   type BuildResolverOptions,
   type Disposer,
+  type Initializer,
   type InjectorFunction,
   type Resolver,
   type ResolverOptions,
