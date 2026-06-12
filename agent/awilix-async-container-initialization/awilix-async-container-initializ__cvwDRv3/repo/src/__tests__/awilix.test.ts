@@ -31,3 +31,12 @@ describe('awilix', () => {
     expect(awilix.aliasTo).toBe(aliasTo)
   })
 })
+
+describe('new initialize exports', () => {
+  it('exports AwilixNotInitializedError', () => {
+    expect(awilix).toHaveProperty('AwilixNotInitializedError')
+  })
+  it('exports AwilixInitializationError', () => {
+    expect(awilix).toHaveProperty('AwilixInitializationError')
+  })
+})

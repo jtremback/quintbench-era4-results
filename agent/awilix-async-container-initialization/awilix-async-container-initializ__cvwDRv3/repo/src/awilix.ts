@@ -7,6 +7,9 @@ export {
   type NameAndRegistrationPair,
   type RegistrationHash,
   type ResolveOptions,
+  type InitializeOptions,
+  type InitializeResult,
+  type ServiceInitMetrics,
   createContainer,
 } from './container'
 export {
@@ -14,6 +17,8 @@ export {
   AwilixRegistrationError,
   AwilixResolutionError,
   AwilixTypeError,
+  AwilixNotInitializedError,
+  AwilixInitializationError,
 } from './errors'
 export { InjectionMode, type InjectionModeType } from './injection-mode'
 export { Lifetime, type LifetimeType } from './lifetime'
@@ -26,6 +31,7 @@ export {
 export {
   type BuildResolverOptions,
   type Disposer,
+  type Initializer,
   type InjectorFunction,
   type Resolver,
   type ResolverOptions,

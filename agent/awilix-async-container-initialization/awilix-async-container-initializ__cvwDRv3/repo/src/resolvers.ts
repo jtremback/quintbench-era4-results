@@ -26,6 +26,15 @@ export type InjectorFunction = <T extends object>(
 ) => object
 
 /**
+ * A function that initializes a resolved instance.
+ * May return a replacement instance (or a Promise thereof).
+ * If the return value is undefined or null, the original instance is used.
+ */
+export type Initializer<T> = (
+  instance: T,
+) => T | void | Promise<T | void>
+
+/**
  * A resolver object returned by asClass(), asFunction() or asValue().
  */
 export interface Resolver<T> extends ResolverOptions<T> {
@@ -46,6 +55,17 @@ export interface BuildResolver<T> extends Resolver<T>, BuildResolverOptions<T> {
   proxy(): this
   classic(): this
   inject(injector: InjectorFunction): this
+  /**
+   * Sets an asynchronous initializer function for this registration.
+   * The initializer is called with the resolved instance after it is created.
+   * It may return a replacement instance.
+   */
+  initializer(fn: Initializer<T>): this
+  /**
+   * @internal
+   * The parsed dependency names for this resolver (used for initialization ordering).
+   */
+  _dependencies?: string[]
 }
 
 /**
@@ -107,6 +127,10 @@ export interface BuildResolverOptions<T>
    * Injector function to provide additional parameters.
    */
   injector?: InjectorFunction
+  /**
+   * An asynchronous initializer function called with the resolved instance.
+   */
+  initializerFn?: Initializer<T>
 }
 
 /**
@@ -167,10 +191,11 @@ export function asFunction<T>(
 
   opts = makeOptions(defaults, opts, (fn as any)[RESOLVER])
 
-  const resolve = generateResolve(fn)
+  const { resolve, dependencies } = generateResolve(fn)
   const result = {
     resolve,
     ...opts,
+    _dependencies: dependencies,
   }
 
   return createDisposableResolver(createBuildResolver(result))
@@ -210,11 +235,12 @@ export function asClass<T = object>(
     return Reflect.construct(Type, args)
   }
 
-  const resolve = generateResolve(newClass, Type)
+  const { resolve, dependencies } = generateResolve(newClass, Type)
   return createDisposableResolver(
     createBuildResolver({
       ...opts,
       resolve,
+      _dependencies: dependencies,
     }),
   )
 }
@@ -268,6 +294,15 @@ export function createBuildResolver<T, B extends Resolver<T>>(
     })
   }
 
+  function initializerMethod(this: any, fn: Initializer<T>) {
+    return createDisposableResolver(
+      createBuildResolver({
+        ...this,
+        initializerFn: fn,
+      }),
+    )
+  }
+
   return updateResolver(obj, {
     setLifetime,
     inject,
@@ -277,6 +312,7 @@ export function createBuildResolver<T, B extends Resolver<T>>(
     setInjectionMode,
     proxy: partial(setInjectionMode, InjectionMode.PROXY),
     classic: partial(setInjectionMode, InjectionMode.CLASSIC),
+    initializer: initializerMethod,
   })
 }
 
@@ -442,13 +478,13 @@ function createInjectorProxy<T extends object>(
  * @param {Function} dependencyParseTarget
  * The function to parse for the dependencies of the construction target
  *
- * @param {boolean} isFunction
- * Is the resolution target an actual function or a mask for a constructor?
- *
- * @return {Function}
- * The function used for dependency resolution
+ * @return {object}
+ * An object with the resolve function and the parsed dependency names
  */
-function generateResolve(fn: Function, dependencyParseTarget?: Function) {
+function generateResolve(
+  fn: Function,
+  dependencyParseTarget?: Function,
+): { resolve: <T extends object>(this: BuildResolver<any>, container: AwilixContainer<T>) => any; dependencies: string[] } {
   // If the function used for dependency parsing is falsy, use the supplied function
   if (!dependencyParseTarget) {
     dependencyParseTarget = fn
@@ -458,10 +494,11 @@ function generateResolve(fn: Function, dependencyParseTarget?: Function) {
   // NOTE: we do this regardless of whether PROXY is used or not,
   // because if this fails, we want it to fail early (at startup) rather
   // than at resolution time.
-  const dependencies = parseDependencies(dependencyParseTarget)
+  const parsedDeps = parseDependencies(dependencyParseTarget)
+  const dependencies = parsedDeps.map((p) => p.name)
 
   // Use a regular function instead of an arrow function to facilitate binding to the resolver.
-  return function resolve<T extends object>(
+  function resolve<T extends object>(
     this: BuildResolver<any>,
     container: AwilixContainer<T>,
   ) {
@@ -483,19 +520,21 @@ function generateResolve(fn: Function, dependencyParseTarget?: Function) {
     }
 
     // We have dependencies so we need to resolve them manually
-    if (dependencies.length > 0) {
-      const resolve = this.injector
+    if (parsedDeps.length > 0) {
+      const resolveFn = this.injector
         ? wrapWithLocals(container, this.injector(container))
         : container.resolve
 
-      const children = dependencies.map((p) =>
-        resolve(p.name, { allowUnregistered: p.optional }),
+      const children = parsedDeps.map((p) =>
+        resolveFn(p.name, { allowUnregistered: p.optional }),
       )
       return fn(...children)
     }
 
     return fn()
   }
+
+  return { resolve, dependencies }
 }
 
 /**
