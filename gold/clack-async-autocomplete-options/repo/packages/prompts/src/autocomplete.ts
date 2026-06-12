@@ -42,31 +42,28 @@ function getSelectedOptions<T>(values: T[], options: Option<T>[]): Option<T>[] {
 }
 
 interface AutocompleteSharedOptions<Value> extends CommonOptions {
-	/**
-	 * The message to display to the user.
-	 */
 	message: string;
-	/**
-	 * Available options for the autocomplete prompt.
-	 */
-	options: Option<Value>[] | ((this: AutocompletePrompt<Option<Value>>) => Option<Value>[]);
-	/**
-	 * Maximum number of items to display at once.
-	 */
+	options:
+		| Option<Value>[]
+		| ((this: AutocompletePrompt<Option<Value>>) => Option<Value>[])
+		| ((search: string, opts: { signal: AbortSignal }) => Promise<Option<Value>[]>);
 	maxItems?: number;
-	/**
-	 * Placeholder text to display when no input is provided.
-	 */
 	placeholder?: string;
-	/**
-	 * Validates the value
-	 */
 	validate?: (value: Value | Value[] | undefined) => string | Error | undefined;
-	/**
-	 * Custom filter function to match options against search input.
-	 * If not provided, a default filter that matches label, hint, and value is used.
-	 */
 	filter?: (search: string, option: Option<Value>) => boolean;
+	debounceMs?: number;
+	cacheResults?: boolean;
+	maxCacheSize?: number;
+	minSearchLength?: number;
+	maxRetries?: number;
+	retryDelay?: number;
+	retryBackoff?: 'linear' | 'exponential';
+	staleWhileRevalidate?: boolean;
+	fallbackOptions?: Option<Value>[];
+	loadingMinDuration?: number;
+	loadingMessage?: string;
+	noResultsMessage?: string;
+	searchTooShortMessage?: string;
 }
 
 export interface AutocompleteOptions<Value> extends AutocompleteSharedOptions<Value> {
@@ -86,6 +83,16 @@ export const autocomplete = <Value>(opts: AutocompleteOptions<Value>) => {
 		initialValue: opts.initialValue ? [opts.initialValue] : undefined,
 		initialUserInput: opts.initialUserInput,
 		placeholder: opts.placeholder,
+		debounceMs: opts.debounceMs,
+		cacheResults: opts.cacheResults,
+		maxCacheSize: opts.maxCacheSize,
+		minSearchLength: opts.minSearchLength,
+		maxRetries: opts.maxRetries,
+		retryDelay: opts.retryDelay,
+		retryBackoff: opts.retryBackoff,
+		staleWhileRevalidate: opts.staleWhileRevalidate,
+		fallbackOptions: opts.fallbackOptions,
+		loadingMinDuration: opts.loadingMinDuration,
 		filter:
 			opts.filter ??
 			((search: string, opt: Option<Value>) => {
@@ -144,7 +151,6 @@ export const autocomplete = <Value>(opts: AutocompleteOptions<Value>) => {
 					const barStyle = this.state === 'error' ? 'yellow' : 'cyan';
 					const guidePrefix = hasGuide ? `${styleText(barStyle, S_BAR)}  ` : '';
 					const guidePrefixEnd = hasGuide ? styleText(barStyle, S_BAR_END) : '';
-					// Display cursor position - show plain text in navigation mode
 					let searchText = '';
 					if (this.isNavigating || showPlaceholder) {
 						const searchTextValue = showPlaceholder ? placeholder : userInput;
@@ -153,7 +159,6 @@ export const autocomplete = <Value>(opts: AutocompleteOptions<Value>) => {
 						searchText = ` ${this.userInputWithCursor}`;
 					}
 
-					// Show match count if filtered
 					const matches =
 						this.filteredOptions.length !== options.length
 							? styleText(
@@ -162,10 +167,23 @@ export const autocomplete = <Value>(opts: AutocompleteOptions<Value>) => {
 								)
 							: '';
 
-					// No matches message
+					const loadingMessage = this.loading
+						? [`${guidePrefix}${styleText('dim', opts.loadingMessage ?? 'Loading...')}`]
+						: [];
+
+					const errorMessage = this.loadError
+						? [`${guidePrefix}${styleText('yellow', this.loadError)}`]
+						: [];
+
+					const searchTooShortMessage = this.searchTooShort
+						? [
+								`${guidePrefix}${styleText('dim', opts.searchTooShortMessage ?? `Type at least ${opts.minSearchLength ?? 0} characters to search`)}`,
+							]
+						: [];
+
 					const noResults =
-						this.filteredOptions.length === 0 && userInput
-							? [`${guidePrefix}${styleText('yellow', 'No matches found')}`]
+						!this.loading && !this.searchTooShort && this.filteredOptions.length === 0 && userInput
+							? [`${guidePrefix}${styleText('yellow', opts.noResultsMessage ?? 'No matches found')}`]
 							: [];
 
 					const validationError =
@@ -176,6 +194,9 @@ export const autocomplete = <Value>(opts: AutocompleteOptions<Value>) => {
 					}
 					headings.push(
 						`${guidePrefix}${styleText('dim', 'Search:')}${searchText}${matches}`,
+						...loadingMessage,
+						...errorMessage,
+						...searchTooShortMessage,
 						...noResults,
 						...validationError
 					);
@@ -269,6 +290,16 @@ export const autocompleteMultiselect = <Value>(opts: AutocompleteMultiSelectOpti
 		options: opts.options,
 		multiple: true,
 		placeholder: opts.placeholder,
+		debounceMs: opts.debounceMs,
+		cacheResults: opts.cacheResults,
+		maxCacheSize: opts.maxCacheSize,
+		minSearchLength: opts.minSearchLength,
+		maxRetries: opts.maxRetries,
+		retryDelay: opts.retryDelay,
+		retryBackoff: opts.retryBackoff,
+		staleWhileRevalidate: opts.staleWhileRevalidate,
+		fallbackOptions: opts.fallbackOptions,
+		loadingMinDuration: opts.loadingMinDuration,
 		filter:
 			opts.filter ??
 			((search, opt) => {
@@ -319,7 +350,6 @@ export const autocompleteMultiselect = <Value>(opts: AutocompleteMultiSelectOpti
 				}
 				default: {
 					const barStyle = this.state === 'error' ? 'yellow' : 'cyan';
-					// Instructions
 					const instructions = [
 						`${styleText('dim', '↑/↓')} to navigate`,
 						`${styleText('dim', this.isNavigating ? 'Space/Tab:' : 'Tab:')} select`,
@@ -327,23 +357,38 @@ export const autocompleteMultiselect = <Value>(opts: AutocompleteMultiSelectOpti
 						`${styleText('dim', 'Type:')} to search`,
 					];
 
-					// No results message
+					const loadingMessage = this.loading
+						? [`${styleText(barStyle, S_BAR)}  ${styleText('dim', opts.loadingMessage ?? 'Loading...')}`]
+						: [];
+
+					const asyncErrorMessage = this.loadError
+						? [`${styleText(barStyle, S_BAR)}  ${styleText('yellow', this.loadError)}`]
+						: [];
+
+					const searchTooShortMessage = this.searchTooShort
+						? [
+								`${styleText(barStyle, S_BAR)}  ${styleText('dim', opts.searchTooShortMessage ?? `Type at least ${opts.minSearchLength ?? 0} characters to search`)}`,
+							]
+						: [];
+
 					const noResults =
-						this.filteredOptions.length === 0 && userInput
-							? [`${styleText(barStyle, S_BAR)}  ${styleText('yellow', 'No matches found')}`]
+						!this.loading && !this.searchTooShort && this.filteredOptions.length === 0 && userInput
+							? [`${styleText(barStyle, S_BAR)}  ${styleText('yellow', opts.noResultsMessage ?? 'No matches found')}`]
 							: [];
 
-					const errorMessage =
+					const validationError =
 						this.state === 'error'
 							? [`${styleText(barStyle, S_BAR)}  ${styleText('yellow', this.error)}`]
 							: [];
 
-					// Calculate header and footer line counts for rowPadding
 					const headerLines = [
 						...`${title}${styleText(barStyle, S_BAR)}`.split('\n'),
 						`${styleText(barStyle, S_BAR)}  ${styleText('dim', 'Search:')} ${searchText}${matches}`,
+						...loadingMessage,
+						...asyncErrorMessage,
+						...searchTooShortMessage,
 						...noResults,
-						...errorMessage,
+						...validationError,
 					];
 					const footerLines = [
 						`${styleText(barStyle, S_BAR)}  ${instructions.join(' • ')}`,
