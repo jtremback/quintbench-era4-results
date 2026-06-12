@@ -5,6 +5,7 @@ package experimental
 
 import (
 	"github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/experimental/snapshot"
 )
 
 // InternalModule is an api.Module that exposes additional
@@ -38,4 +39,12 @@ type InternalFunction interface {
 	// location in the original source files. Returns 0 if the offset cannot
 	// be calculated.
 	SourceOffsetForPC(pc ProgramCounter) uint64
+}
+
+// NewSnapshotCoordinator creates a new snapshot.Coordinator for capturing and
+// restoring multi-module WebAssembly memory snapshots. It is a convenience
+// wrapper around snapshot.NewCoordinator for callers who already import the
+// experimental package.
+func NewSnapshotCoordinator() *snapshot.Coordinator {
+	return snapshot.NewCoordinator()
 }
