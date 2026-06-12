@@ -14,6 +14,7 @@
 
 import contextlib
 import logging
+import threading as _threading
 import time
 
 from mobly import asserts
@@ -162,4 +163,37 @@ def expect_no_raises(message=None, extras=None):
     recorder.add_error(e_record)
 
 
-recorder = _ExpectErrorRecorder(DEFAULT_TEST_RESULT_RECORD)
+_local = _threading.local()
+
+
+def _get_recorder():
+  """Returns the thread-local recorder, creating one if needed."""
+  r = getattr(_local, 'recorder', None)
+  if r is None:
+    _local.recorder = _ExpectErrorRecorder(DEFAULT_TEST_RESULT_RECORD)
+  return _local.recorder
+
+
+class _RecorderProxy:
+  """Thread-local proxy for _ExpectErrorRecorder.
+
+  Each thread gets its own _ExpectErrorRecorder, so concurrent test
+  executions don't interfere with each other's expect error tracking.
+  """
+
+  def reset_internal_states(self, record=None):
+    _get_recorder().reset_internal_states(record)
+
+  @property
+  def has_error(self):
+    return _get_recorder().has_error
+
+  @property
+  def error_count(self):
+    return _get_recorder().error_count
+
+  def add_error(self, error):
+    _get_recorder().add_error(error)
+
+
+recorder = _RecorderProxy()
