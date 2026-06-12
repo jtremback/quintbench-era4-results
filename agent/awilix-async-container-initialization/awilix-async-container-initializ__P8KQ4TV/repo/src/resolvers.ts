@@ -53,6 +53,8 @@ export interface BuildResolver<T> extends Resolver<T>, BuildResolverOptions<T> {
  */
 export interface DisposableResolverOptions<T> extends ResolverOptions<T> {
   dispose?: Disposer<T>
+  _initializer?: InitializerFn<T>
+  _dependencies?: string[]
 }
 
 /**
@@ -62,12 +64,22 @@ export interface DisposableResolver<T>
   extends Resolver<T>,
     DisposableResolverOptions<T> {
   disposer(dispose: Disposer<T>): this
+  initializer(fn: InitializerFn<T>): this
 }
 
 /**
  * Disposer function type.
  */
 export type Disposer<T> = (value: T) => any | Promise<any>
+
+/**
+ * Initializer function type. Receives the resolved instance and may return
+ * a replacement instance (or a Promise of one). If it returns undefined/void,
+ * the original instance is kept.
+ */
+export type InitializerFn<T> = (
+  instance: T,
+) => T | void | Promise<T | void>
 
 /**
  * The options when registering a class, function or value.
@@ -170,6 +182,7 @@ export function asFunction<T>(
   const resolve = generateResolve(fn)
   const result = {
     resolve,
+    _dependencies: (resolve as any)._dependencies as string[],
     ...opts,
   }
 
@@ -215,6 +228,7 @@ export function asClass<T = object>(
     createBuildResolver({
       ...opts,
       resolve,
+      _dependencies: (resolve as any)._dependencies as string[],
     }),
   )
 }
@@ -295,8 +309,16 @@ export function createDisposableResolver<T, B extends Resolver<T>>(
     })
   }
 
+  function initializer(this: any, fn: InitializerFn<T>) {
+    return createDisposableResolver({
+      ...this,
+      _initializer: fn,
+    })
+  }
+
   return updateResolver(obj, {
     disposer,
+    initializer,
   })
 }
 
@@ -461,7 +483,7 @@ function generateResolve(fn: Function, dependencyParseTarget?: Function) {
   const dependencies = parseDependencies(dependencyParseTarget)
 
   // Use a regular function instead of an arrow function to facilitate binding to the resolver.
-  return function resolve<T extends object>(
+  const resolveFn = function resolve<T extends object>(
     this: BuildResolver<any>,
     container: AwilixContainer<T>,
   ) {
@@ -496,6 +518,9 @@ function generateResolve(fn: Function, dependencyParseTarget?: Function) {
 
     return fn()
   }
+  // Expose parsed dependency names so the container can build the init graph
+  ;(resolveFn as any)._dependencies = dependencies.map((p: any) => p.name)
+  return resolveFn
 }
 
 /**
