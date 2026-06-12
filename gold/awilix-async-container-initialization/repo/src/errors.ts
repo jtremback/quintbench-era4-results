@@ -172,3 +172,31 @@ export class AwilixRegistrationError extends AwilixError {
     super(msg)
   }
 }
+
+/**
+ * Error thrown when attempting to resolve a service that has an initializer
+ * but the container has not been initialized yet.
+ */
+export class AwilixNotInitializedError extends AwilixError {
+  constructor(name: string | symbol) {
+    const stringName = name.toString()
+    super(
+      `Could not resolve '${stringName}'. The service has an initializer but the container is not initialized. Call container.initialize() first.`,
+    )
+  }
+}
+
+/**
+ * Error thrown when container initialization fails.
+ */
+export class AwilixInitializationError extends AwilixError {
+  cause: Error
+
+  constructor(name: string | symbol, cause: Error) {
+    const stringName = name.toString()
+    super(
+      `Initialization of '${stringName}' failed: ${cause.message}`,
+    )
+    this.cause = cause
+  }
+}

@@ -7,10 +7,15 @@ export {
   type NameAndRegistrationPair,
   type RegistrationHash,
   type ResolveOptions,
+  type InitializeOptions,
+  type InitializeResult,
+  type ServiceInitMetrics,
   createContainer,
 } from './container'
 export {
   AwilixError,
+  AwilixInitializationError,
+  AwilixNotInitializedError,
   AwilixRegistrationError,
   AwilixResolutionError,
   AwilixTypeError,
